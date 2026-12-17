@@ -47,6 +47,15 @@ public class IncrementalCallState {
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
+    private void drainFromPublisher() {
+        try {
+            drainIncrementalCalls();
+        } catch (Throwable e) {
+            // A synchronous failure in invoke() bypasses whenComplete.
+            publisher.get().offerError(e);
+        }
+    }
+
     private void drainIncrementalCalls() {
         IncrementalCallState previous = CURRENT_DRAIN.get();
         CURRENT_DRAIN.set(this);
@@ -82,7 +91,7 @@ public class IncrementalCallState {
                         if (remainingCalls == 0) {
                             publisher.get().noMoreData();
                         } else if (!incrementalCalls.isEmpty() && CURRENT_DRAIN.get() != this) {
-                            drainIncrementalCalls();
+                            drainFromPublisher();
                         }
                     });
             incrementalCall = incrementalCalls.poll();
@@ -175,7 +184,7 @@ public class IncrementalCallState {
     private Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> createPublisher() {
         // this will be created once and once only - any extra calls to .get() will return the previously created
         // singleton object
-        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(this::drainIncrementalCalls));
+        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(this::drainFromPublisher));
     }
 
     /**

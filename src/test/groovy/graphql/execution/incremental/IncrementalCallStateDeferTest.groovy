@@ -61,6 +61,24 @@ class IncrementalCallStateDeferTest extends Specification {
         assertResultsSizeAndHasNextRule(1 + 2 * pending.size(), subscriber.values())
     }
 
+    def "a synchronous failure after a completed call is reported to the subscriber"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def payload = DeferPayload.newDeferredItem().build()
+        incrementalCallState.enqueue({ CompletableFuture.completedFuture(payload) } as IncrementalCall)
+        incrementalCallState.enqueue({ throw failure } as IncrementalCall)
+        def subscriber = new TestSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        incrementalCallState.startDeferredCalls().subscribe(subscriber)
+
+        then:
+        subscriber.assertSubscribed().assertError(failure).assertNotComplete()
+
+        where:
+        failure << [new IllegalStateException("Failed to start a deferred call"), new AssertionError("Unexpected result")]
+    }
+
     def "calls within calls are enqueued correctly"() {
         given:
         def incrementalCallState = new IncrementalCallState()
