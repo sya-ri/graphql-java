@@ -45,13 +45,11 @@ public class IncrementalCallState {
 
     @SuppressWarnings("FutureReturnValueIgnored")
     private void drainIncrementalCalls() {
-        IncrementalCall<? extends IncrementalPayload> incrementalCall = incrementalCalls.poll();
-
-        while (incrementalCall != null) {
+        IncrementalCall<? extends IncrementalPayload> incrementalCall;
+        while ((incrementalCall = incrementalCalls.poll()) != null) {
             IncrementalCall<? extends IncrementalPayload> currentCall = incrementalCall;
             AlternativeCallContext parentContext = callParents.remove(currentCall);
             if (isDiscarded(parentContext)) {
-                incrementalCall = incrementalCalls.poll();
                 continue;
             }
             currentCall.invoke()
@@ -73,7 +71,6 @@ public class IncrementalCallState {
                             drainIncrementalCalls();
                         }
                     });
-            incrementalCall = incrementalCalls.poll();
         }
     }
 
@@ -96,7 +93,7 @@ public class IncrementalCallState {
             return pendingCalls.get();
         }
         if (completedCall instanceof DeferredFragmentCall deferred && ((DeferPayload) payload).getData() == null) {
-            discardChildren(deferred.getAlternativeCallContext());
+            discardChildren(deferred);
         }
         if (parentContext != null && childrenByParent.containsKey(parentContext)) {
             readyChildrenByParent.computeIfAbsent(parentContext, key -> new ArrayList<>()).add(completedCall);
@@ -128,26 +125,24 @@ public class IncrementalCallState {
         return remainingCalls;
     }
 
-    private void discardChildren(AlternativeCallContext parent) {
+    private void discardChildren(DeferredFragmentCall parent) {
         // Account for all descendants before computing hasNext, including calls still in flight.
-        Deque<AlternativeCallContext> toDiscard = new ArrayDeque<>();
+        Deque<IncrementalCall<? extends IncrementalPayload>> toDiscard = new ArrayDeque<>();
         toDiscard.add(parent);
         while (!toDiscard.isEmpty()) {
-            AlternativeCallContext context = toDiscard.remove();
+            IncrementalCall<? extends IncrementalPayload> call = toDiscard.remove();
+            if (!(call instanceof DeferredFragmentCall deferred)) {
+                continue;
+            }
+            AlternativeCallContext context = deferred.getAlternativeCallContext();
             context.discard();
             readyChildrenByParent.remove(context);
             List<IncrementalCall<? extends IncrementalPayload>> children = childrenByParent.remove(context);
             if (children != null) {
                 pendingCalls.addAndGet(-children.size());
-                children.forEach(child -> discardChild(child, toDiscard));
+                children.forEach(readyPayloads::remove);
+                toDiscard.addAll(children);
             }
-        }
-    }
-
-    private void discardChild(IncrementalCall<?> child, Deque<AlternativeCallContext> toDiscard) {
-        readyPayloads.remove(child);
-        if (child instanceof DeferredFragmentCall deferred) {
-            toDiscard.add(deferred.getAlternativeCallContext());
         }
     }
 
