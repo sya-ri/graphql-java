@@ -1624,6 +1624,24 @@ class DeferExecutionSupportIntegrationTest extends Specification {
     }
 
 
+    def "only the last list item ends an eagerly started defer"() {
+        given:
+        def executionInput = ExecutionInput.newExecutionInput()
+                .graphQLContext([
+                        (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): true
+                ])
+                .query('{ posts { __typename ... @defer { id } } }')
+                .build()
+
+        when:
+        def results = getIncrementalResults(graphQL.execute(executionInput))
+
+        then:
+        results*.hasNext == [true, true, false]
+        results.collect { it.incremental[0].data.id }.sort() == ["1001", "1002", "1003"]
+    }
+
     def "two fragments one with defer and one without"() {
         given:
         def query = '''

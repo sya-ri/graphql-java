@@ -42,6 +42,8 @@ public class IncrementalCallState {
     private final Map<IncrementalCall<? extends IncrementalPayload>, AlternativeCallContext> callParents = new LinkedHashMap<>();
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
+    private boolean initialResultReady;
+    private @Nullable IncrementalPayload pendingEagerPayload;
 
     @SuppressWarnings("FutureReturnValueIgnored")
     private void drainIncrementalCalls() {
@@ -95,6 +97,11 @@ public class IncrementalCallState {
     }
 
     private int publishPayload(IncrementalPayload payload) {
+        // Eager execution can finish one list item before we discover deferred calls on the next.
+        if (!initialResultReady && pendingCalls.get() == 1) {
+            pendingEagerPayload = payload;
+            return 1;
+        }
         int remainingCalls = pendingCalls.decrementAndGet();
         DelayedIncrementalPartialResult executionResult = newIncrementalExecutionResult()
                 .incrementalItems(Collections.singletonList(payload))
@@ -102,6 +109,17 @@ public class IncrementalCallState {
                 .build();
         publisher.get().offer(executionResult);
         return remainingCalls;
+    }
+
+    private void publishPendingEagerPayload() {
+        if (pendingEagerPayload == null) {
+            return;
+        }
+        IncrementalPayload payload = pendingEagerPayload;
+        pendingEagerPayload = null;
+        if (publishPayload(payload) == 0) {
+            publisher.get().noMoreData();
+        }
     }
 
     private void releaseChildren(
@@ -137,6 +155,7 @@ public class IncrementalCallState {
             incrementalCallsDetected.set(true);
             incrementalCalls.offer(incrementalCall);
             pendingCalls.incrementAndGet();
+            publishPendingEagerPayload();
         });
     }
 
@@ -162,13 +181,16 @@ public class IncrementalCallState {
     }
 
     /**
-     * This method will return a {@link Publisher} of deferred results.  No field processing will be done
-     * until a {@link org.reactivestreams.Subscriber} is attached to this publisher.  Once a {@link org.reactivestreams.Subscriber}
-     * is attached the deferred field result processing will be started and published as a series of events.
+     * Called when the initial result is ready. Unless eager execution is enabled, deferred calls
+     * start when a {@link org.reactivestreams.Subscriber} subscribes to the returned {@link Publisher}.
      *
      * @return the publisher of deferred results
      */
     public Publisher<DelayedIncrementalPartialResult> startDeferredCalls() {
+        publisherLock.runLocked(() -> {
+            initialResultReady = true;
+            publishPendingEagerPayload();
+        });
         return publisher.get();
     }
 
