@@ -1,6 +1,7 @@
 package graphql.execution.incremental;
 
 import graphql.Internal;
+import graphql.execution.AbortExecutionException;
 import graphql.execution.reactive.SingleSubscriberPublisher;
 import graphql.incremental.DelayedIncrementalPartialResult;
 import graphql.incremental.IncrementalPayload;
@@ -46,7 +47,7 @@ public class IncrementalCallState {
     private @Nullable IncrementalPayload pendingEagerPayload;
 
     @SuppressWarnings("FutureReturnValueIgnored")
-    private void drainIncrementalCalls() {
+    private void drainIncrementalCalls(boolean eager) {
         IncrementalCall<? extends IncrementalPayload> incrementalCall = incrementalCalls.poll();
 
         while (incrementalCall != null) {
@@ -65,9 +66,10 @@ public class IncrementalCallState {
 
                         if (remainingCalls == 0) {
                             publisher.get().noMoreData();
+                        } else if (eager) {
+                            startDrainingNow();
                         } else {
-                            // Nested calls were added, let's try to drain the queue again.
-                            drainIncrementalCalls();
+                            drainIncrementalCalls(false);
                         }
                     });
             incrementalCall = incrementalCalls.poll();
@@ -177,7 +179,7 @@ public class IncrementalCallState {
     private Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> createPublisher() {
         // this will be created once and once only - any extra calls to .get() will return the previously created
         // singleton object
-        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(this::drainIncrementalCalls));
+        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(() -> drainIncrementalCalls(false)));
     }
 
     /**
@@ -195,7 +197,13 @@ public class IncrementalCallState {
     }
 
     public void startDrainingNow() {
-        drainIncrementalCalls();
+        try {
+            drainIncrementalCalls(true);
+        } catch (AbortExecutionException e) {
+            // A partial initial result can still expose the publisher after an abort.
+            publisher.get().offerError(e);
+            throw e;
+        }
     }
 
 }

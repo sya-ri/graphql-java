@@ -2,6 +2,7 @@ package graphql.execution.incremental
 
 import com.google.common.collect.Iterables
 import graphql.Directives
+import graphql.ErrorType
 import graphql.ExecutionInput
 import graphql.ExecutionResult
 import graphql.ExperimentalApi
@@ -9,7 +10,9 @@ import graphql.GraphQL
 import graphql.GraphqlErrorBuilder
 import graphql.GraphQLContext
 import graphql.TestUtil
+import graphql.execution.AbortExecutionException
 import graphql.execution.DataFetcherResult
+import graphql.execution.instrumentation.SimplePerformantInstrumentation
 import graphql.execution.pubsub.CapturingSubscriber
 import graphql.incremental.DelayedIncrementalPartialResult
 import graphql.incremental.IncrementalExecutionResult
@@ -1624,22 +1627,106 @@ class DeferExecutionSupportIntegrationTest extends Specification {
     }
 
 
-    def "only the last list item ends an eagerly started defer"() {
-        given:
-        def executionInput = ExecutionInput.newExecutionInput()
+    private static ExecutionInput eagerInput(String query = '{ posts { __typename ... @defer { id } } }') {
+        return ExecutionInput.newExecutionInput()
                 .graphQLContext([
                         (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
                         (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): true
                 ])
-                .query('{ posts { __typename ... @defer { id } } }')
+                .query(query)
                 .build()
+    }
 
+    def "only the last list item ends an eagerly started defer"() {
         when:
-        def results = getIncrementalResults(graphQL.execute(executionInput))
+        def results = getIncrementalResults(graphQL.execute(eagerInput()))
 
         then:
         results*.hasNext == [true, true, false]
         results.collect { it.incremental[0].data.id }.sort() == ["1001", "1002", "1003"]
+    }
+
+    def "an eager result stays open while a later list item is pending"() {
+        given:
+        def secondId = new CompletableFuture<String>()
+        def wiring = RuntimeWiring.newRuntimeWiring()
+                .type(newTypeWiring("Query").dataFetcher("posts", { [[id: "1001"], [id: secondId]] } as DataFetcher))
+                .type(newTypeWiring("Item").typeResolver(itemTypeResolver()))
+                .build()
+        def schema = TestUtil.schema(schemaSpec, wiring)
+                .transform({ b -> b.additionalDirective(Directives.DeferDirective) })
+        def testGraphQL = GraphQL.newGraphQL(schema).build()
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(eagerInput()).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        subscriber.events*.hasNext() == [true]
+        !subscriber.isDone().get()
+
+        when:
+        secondId.complete("1002")
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [true, false]
+        subscriber.events.collect { it.incremental[0].data.id } == ["1001", "1002"]
+    }
+
+    def "aborting a later eager call does not leave an open incremental result"() {
+        given:
+        int started = 0
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> { parameters, state ->
+                if (++started == 2) {
+                    parameters.executionContext.executionInput.cancel()
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+
+        when:
+        def result = testGraphQL.executeAsync(eagerInput()).get(5, TimeUnit.SECONDS)
+
+        then:
+        started == 2
+        result.errors*.errorType == [ErrorType.ExecutionAborted]
+        !(result instanceof IncrementalExecutionResult)
+    }
+
+    def "an abort in a nested eager call reaches the subscriber when initial data is present"() {
+        given:
+        int started = 0
+        def abort = new AbortExecutionException("stop")
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> {
+                if (++started == failAt) {
+                    throw abort
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(eagerInput(query)).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        result.data.__typename == "Query"
+        subscriber.subscription != null
+        subscriber.isCompletedExceptionally()
+        (subscriber.throwable.cause ?: subscriber.throwable) == abort
+
+        where:
+        failAt | query
+        1      | '{ __typename postById(id: "1001") { latestComment { __typename ... @defer { title } } } }'
+        2      | '{ __typename ... @defer { postById(id: "1001") { __typename ... @defer { id } } } }'
+        3      | '{ __typename ... @defer { postById(id: "1001") { ... @defer(label: "a") { id } ... @defer(label: "b") { other: id } } } }'
     }
 
     def "two fragments one with defer and one without"() {
