@@ -33,6 +33,10 @@ import static graphql.incremental.DelayedIncrementalPartialResultImpl.newIncreme
  */
 @Internal
 public class IncrementalCallState {
+    // A future registered by an earlier drain can complete inline during a later one.
+    // The active loop on this thread will pick up nested calls on its next poll.
+    private static final ThreadLocal<IncrementalCallState> CURRENT_DRAIN = new ThreadLocal<>();
+
     private final AtomicBoolean incrementalCallsDetected = new AtomicBoolean(false);
     private final Deque<IncrementalCall<? extends IncrementalPayload>> incrementalCalls = new ConcurrentLinkedDeque<>();
     private final Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> publisher = createPublisher();
@@ -43,8 +47,22 @@ public class IncrementalCallState {
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
-    @SuppressWarnings("FutureReturnValueIgnored")
     private void drainIncrementalCalls() {
+        IncrementalCallState previous = CURRENT_DRAIN.get();
+        CURRENT_DRAIN.set(this);
+        try {
+            drainQueuedCalls();
+        } finally {
+            if (previous == null) {
+                CURRENT_DRAIN.remove();
+            } else {
+                CURRENT_DRAIN.set(previous);
+            }
+        }
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored")
+    private void drainQueuedCalls() {
         IncrementalCall<? extends IncrementalPayload> incrementalCall = incrementalCalls.poll();
 
         while (incrementalCall != null) {
@@ -63,8 +81,7 @@ public class IncrementalCallState {
 
                         if (remainingCalls == 0) {
                             publisher.get().noMoreData();
-                        } else {
-                            // Nested calls were added, let's try to drain the queue again.
+                        } else if (!incrementalCalls.isEmpty() && CURRENT_DRAIN.get() != this) {
                             drainIncrementalCalls();
                         }
                     });

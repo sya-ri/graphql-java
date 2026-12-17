@@ -4,7 +4,9 @@ package graphql.execution.incremental
 import graphql.ExecutionResultImpl
 import graphql.execution.ResultPath
 import graphql.execution.pubsub.CapturingSubscriber
+import graphql.incremental.DeferPayload
 import graphql.incremental.DelayedIncrementalPartialResult
+import io.reactivex.subscribers.TestSubscriber
 import org.awaitility.Awaitility
 import org.reactivestreams.Publisher
 import spock.lang.Specification
@@ -32,6 +34,31 @@ class IncrementalCallStateDeferTest extends Specification {
         results[0].incremental[0].data["c"] == "C"
         results[1].incremental[0].data["b"] == "B"
         results[2].incremental[0].data["a"] == "A"
+    }
+
+    def "synchronous completions do not recursively drain deferred calls"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def parent = new CompletableFuture<DeferPayload>()
+        def pending = (1..5_000).collect { new CompletableFuture<DeferPayload>() }
+        incrementalCallState.enqueue({ parent } as IncrementalCall)
+        pending.each { future -> incrementalCallState.enqueue({ future } as IncrementalCall) }
+        def subscriber = new TestSubscriber<DelayedIncrementalPartialResult>()
+        incrementalCallState.startDeferredCalls().subscribe(subscriber)
+
+        when: "nested calls also complete futures from the first drain"
+        def payload = DeferPayload.newDeferredItem().build()
+        pending.each { future ->
+            incrementalCallState.enqueue({
+                future.complete(payload)
+                CompletableFuture.completedFuture(payload)
+            } as IncrementalCall)
+        }
+        parent.complete(payload)
+
+        then:
+        subscriber.assertComplete().assertNoErrors()
+        assertResultsSizeAndHasNextRule(1 + 2 * pending.size(), subscriber.values())
     }
 
     def "calls within calls are enqueued correctly"() {
