@@ -79,6 +79,20 @@ class IncrementalCallStateDeferTest extends Specification {
         failure << [new IllegalStateException("Failed to start a deferred call"), new AssertionError("Unexpected result")]
     }
 
+    def "a synchronous failure during eager execution is thrown to the caller"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def failure = new IllegalStateException("Failed to start a deferred call")
+        incrementalCallState.enqueue({ throw failure } as IncrementalCall)
+
+        when:
+        incrementalCallState.startDrainingNow()
+
+        then:
+        def error = thrown(IllegalStateException)
+        error == failure
+    }
+
     def "calls within calls are enqueued correctly"() {
         given:
         def incrementalCallState = new IncrementalCallState()

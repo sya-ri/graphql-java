@@ -47,20 +47,20 @@ public class IncrementalCallState {
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
-    private void drainFromPublisher() {
-        try {
-            drainIncrementalCalls();
-        } catch (Throwable e) {
-            // A synchronous failure in invoke() bypasses whenComplete.
-            publisher.get().offerError(e);
-        }
-    }
-
-    private void drainIncrementalCalls() {
+    private void drainIncrementalCalls(boolean eager) {
+        @Nullable Throwable failure = null;
         IncrementalCallState previous = CURRENT_DRAIN.get();
         CURRENT_DRAIN.set(this);
         try {
-            drainQueuedCalls();
+            IncrementalCall<? extends IncrementalPayload> call;
+            while ((call = incrementalCalls.poll()) != null) {
+                invoke(call);
+            }
+        } catch (Throwable e) {
+            if (eager) {
+                throw e;
+            }
+            failure = e;
         } finally {
             if (previous == null) {
                 CURRENT_DRAIN.remove();
@@ -68,34 +68,33 @@ public class IncrementalCallState {
                 CURRENT_DRAIN.set(previous);
             }
         }
+
+        // Restore the outer drain first because onError can complete one of its futures.
+        if (failure != null) {
+            publisher.get().offerError(failure);
+        }
     }
 
     @SuppressWarnings("FutureReturnValueIgnored")
-    private void drainQueuedCalls() {
-        IncrementalCall<? extends IncrementalPayload> incrementalCall = incrementalCalls.poll();
+    private void invoke(IncrementalCall<? extends IncrementalPayload> currentCall) {
+        currentCall.invoke()
+                .whenComplete((payload, exception) -> {
+                    if (exception != null) {
+                        publisher.get().offerError(exception);
+                        return;
+                    }
 
-        while (incrementalCall != null) {
-            IncrementalCall<? extends IncrementalPayload> currentCall = incrementalCall;
-            currentCall.invoke()
-                    .whenComplete((payload, exception) -> {
-                        if (exception != null) {
-                            publisher.get().offerError(exception);
-                            return;
-                        }
+                    // The assignment of `remainingCalls` and `publisher.offer` need to be synchronized to ensure
+                    // `hasNext` is `false` precisely on the last event offered to the publisher, and that parent
+                    // deferred fragments are always offered before their nested children.
+                    final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload));
 
-                        // The assignment of `remainingCalls` and `publisher.offer` need to be synchronized to ensure
-                        // `hasNext` is `false` precisely on the last event offered to the publisher, and that parent
-                        // deferred fragments are always offered before their nested children.
-                        final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload));
-
-                        if (remainingCalls == 0) {
-                            publisher.get().noMoreData();
-                        } else if (!incrementalCalls.isEmpty() && CURRENT_DRAIN.get() != this) {
-                            drainFromPublisher();
-                        }
-                    });
-            incrementalCall = incrementalCalls.poll();
-        }
+                    if (remainingCalls == 0) {
+                        publisher.get().noMoreData();
+                    } else if (!incrementalCalls.isEmpty() && CURRENT_DRAIN.get() != this) {
+                        drainIncrementalCalls(false);
+                    }
+                });
     }
 
     private int onCallCompleted(IncrementalCall<? extends IncrementalPayload> completedCall, IncrementalPayload payload) {
@@ -184,7 +183,7 @@ public class IncrementalCallState {
     private Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> createPublisher() {
         // this will be created once and once only - any extra calls to .get() will return the previously created
         // singleton object
-        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(this::drainFromPublisher));
+        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(() -> drainIncrementalCalls(false)));
     }
 
     /**
@@ -199,7 +198,7 @@ public class IncrementalCallState {
     }
 
     public void startDrainingNow() {
-        drainIncrementalCalls();
+        drainIncrementalCalls(true);
     }
 
 }
