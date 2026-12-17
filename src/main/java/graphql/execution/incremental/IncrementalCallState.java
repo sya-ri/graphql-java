@@ -2,6 +2,7 @@ package graphql.execution.incremental;
 
 import graphql.Internal;
 import graphql.execution.reactive.SingleSubscriberPublisher;
+import graphql.incremental.DeferPayload;
 import graphql.incremental.DelayedIncrementalPartialResult;
 import graphql.incremental.IncrementalPayload;
 import graphql.util.InterThreadMemoizedSupplier;
@@ -15,11 +16,10 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,8 +38,8 @@ public class IncrementalCallState {
     private final Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> publisher = createPublisher();
     private final AtomicInteger pendingCalls = new AtomicInteger();
     private final LockKit.ReentrantLock publisherLock = new LockKit.ReentrantLock();
-    private final Set<AlternativeCallContext> activeParents = new LinkedHashSet<>();
-    private final Map<IncrementalCall<? extends IncrementalPayload>, AlternativeCallContext> callParents = new LinkedHashMap<>();
+    private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> childrenByParent = new LinkedHashMap<>();
+    private final Map<IncrementalCall<? extends IncrementalPayload>, AlternativeCallContext> callParents = new ConcurrentHashMap<>();
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
@@ -49,17 +49,22 @@ public class IncrementalCallState {
 
         while (incrementalCall != null) {
             IncrementalCall<? extends IncrementalPayload> currentCall = incrementalCall;
+            AlternativeCallContext parentContext = callParents.remove(currentCall);
+            if (isDiscarded(parentContext)) {
+                incrementalCall = incrementalCalls.poll();
+                continue;
+            }
             currentCall.invoke()
                     .whenComplete((payload, exception) -> {
                         if (exception != null) {
-                            publisher.get().offerError(exception);
+                            publisherLock.runLocked(() -> onCallFailed(parentContext, exception));
                             return;
                         }
 
                         // The assignment of `remainingCalls` and `publisher.offer` need to be synchronized to ensure
                         // `hasNext` is `false` precisely on the last event offered to the publisher, and that parent
                         // deferred fragments are always offered before their nested children.
-                        final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload));
+                        final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload, parentContext));
 
                         if (remainingCalls == 0) {
                             publisher.get().noMoreData();
@@ -72,9 +77,28 @@ public class IncrementalCallState {
         }
     }
 
-    private int onCallCompleted(IncrementalCall<? extends IncrementalPayload> completedCall, IncrementalPayload payload) {
-        AlternativeCallContext parentContext = callParents.remove(completedCall);
-        if (parentContext != null && activeParents.contains(parentContext)) {
+    private static boolean isDiscarded(@Nullable AlternativeCallContext parent) {
+        return parent != null && parent.isDiscarded();
+    }
+
+    private void onCallFailed(@Nullable AlternativeCallContext parentContext, Throwable exception) {
+        if (!isDiscarded(parentContext)) {
+            publisher.get().offerError(exception);
+        }
+    }
+
+    private int onCallCompleted(
+            IncrementalCall<? extends IncrementalPayload> completedCall,
+            IncrementalPayload payload,
+            @Nullable AlternativeCallContext parentContext
+    ) {
+        if (isDiscarded(parentContext)) {
+            return pendingCalls.get();
+        }
+        if (completedCall instanceof DeferredFragmentCall deferred && ((DeferPayload) payload).getData() == null) {
+            discardChildren(deferred.getAlternativeCallContext());
+        }
+        if (parentContext != null && childrenByParent.containsKey(parentContext)) {
             readyChildrenByParent.computeIfAbsent(parentContext, key -> new ArrayList<>()).add(completedCall);
             readyPayloads.put(completedCall, payload);
             return pendingCalls.get();
@@ -104,6 +128,29 @@ public class IncrementalCallState {
         return remainingCalls;
     }
 
+    private void discardChildren(AlternativeCallContext parent) {
+        // Account for all descendants before computing hasNext, including calls still in flight.
+        Deque<AlternativeCallContext> toDiscard = new ArrayDeque<>();
+        toDiscard.add(parent);
+        while (!toDiscard.isEmpty()) {
+            AlternativeCallContext context = toDiscard.remove();
+            context.discard();
+            readyChildrenByParent.remove(context);
+            List<IncrementalCall<? extends IncrementalPayload>> children = childrenByParent.remove(context);
+            if (children != null) {
+                pendingCalls.addAndGet(-children.size());
+                children.forEach(child -> discardChild(child, toDiscard));
+            }
+        }
+    }
+
+    private void discardChild(IncrementalCall<?> child, Deque<AlternativeCallContext> toDiscard) {
+        readyPayloads.remove(child);
+        if (child instanceof DeferredFragmentCall deferred) {
+            toDiscard.add(deferred.getAlternativeCallContext());
+        }
+    }
+
     private void releaseChildren(
             IncrementalCall<? extends IncrementalPayload> emittedCall,
             Deque<IncrementalCall<? extends IncrementalPayload>> toEmit
@@ -112,7 +159,7 @@ public class IncrementalCallState {
             return;
         }
         AlternativeCallContext ownContext = ((DeferredFragmentCall) emittedCall).getAlternativeCallContext();
-        activeParents.remove(ownContext);
+        childrenByParent.remove(ownContext);
         List<IncrementalCall<? extends IncrementalPayload>> readyChildren = readyChildrenByParent.remove(ownContext);
         if (readyChildren != null) {
             toEmit.addAll(readyChildren);
@@ -128,11 +175,15 @@ public class IncrementalCallState {
             @Nullable AlternativeCallContext parentContext
     ) {
         publisherLock.runLocked(() -> {
-            if (incrementalCall instanceof DeferredFragmentCall) {
-                activeParents.add(((DeferredFragmentCall) incrementalCall).getAlternativeCallContext());
+            if (isDiscarded(parentContext)) {
+                return;
             }
-            if (parentContext != null && activeParents.contains(parentContext)) {
+            if (incrementalCall instanceof DeferredFragmentCall deferred) {
+                childrenByParent.put(deferred.getAlternativeCallContext(), null);
+            }
+            if (parentContext != null && childrenByParent.containsKey(parentContext)) {
                 callParents.put(incrementalCall, parentContext);
+                childrenByParent.computeIfAbsent(parentContext, key -> new ArrayList<>()).add(incrementalCall);
             }
             incrementalCallsDetected.set(true);
             incrementalCalls.offer(incrementalCall);

@@ -22,6 +22,7 @@ public class AlternativeCallContext {
 
     private final int startLevel;
     private final int fields;
+    private volatile boolean discarded;
 
     private final List<GraphQLError> errors = Collections.synchronizedList(new ArrayList<>());
 
@@ -44,6 +45,13 @@ public class AlternativeCallContext {
         return fields;
     }
 
+    public boolean isDiscarded() {
+        return discarded;
+    }
+
+    public void discard() {
+        discarded = true;
+    }
 
     public void addErrors(List<GraphQLError> errors) {
         this.errors.addAll(errors);

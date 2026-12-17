@@ -1958,6 +1958,63 @@ class DeferExecutionSupportIntegrationTest extends Specification {
         eagerStart << [false, true]
     }
 
+    def "a null deferred parent discards its children without waiting for them"() {
+        given:
+        def required = new CompletableFuture<String>()
+        def content = new CompletableFuture<String>()
+        def post = [id: "1001", nonNullableError: required, latestComment: [content: content]]
+        def wiring = RuntimeWiring.newRuntimeWiring()
+                .type(newTypeWiring("Query").dataFetcher("post", { post } as DataFetcher))
+                .type(newTypeWiring("Item").typeResolver(itemTypeResolver()))
+                .build()
+        def schema = TestUtil.schema(schemaSpec, wiring)
+                .transform({ b -> b.additionalDirective(Directives.DeferDirective) })
+        def input = ExecutionInput.newExecutionInput()
+                .graphQLContext([
+                        (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): eagerStart
+                ])
+                .query('''
+                    {
+                        post {
+                            id
+                            ... @defer(label: "parent") {
+                                latestComment { ... @defer(label: "child") { content } }
+                                nonNullableError
+                            }
+                        }
+                    }
+                ''')
+                .build()
+        def result = GraphQL.newGraphQL(schema).build().executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        when:
+        if (childFirst) {
+            content.complete("discarded")
+        }
+        required.complete(null)
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [false]
+        def payload = subscriber.events[0].incremental[0]
+        payload.label == "parent"
+        payload.data == null
+        payload.errors*.path == [["post", "nonNullableError"]]
+
+        cleanup:
+        content.complete("discarded")
+
+        where:
+        eagerStart | childFirst
+        false      | true
+        false      | false
+        true       | true
+        true       | false
+    }
+
     def "deeply nested defers are delivered in parent-before-child order when inner resolves faster"() {
         given:
         def sdl = '''

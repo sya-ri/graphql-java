@@ -4,6 +4,7 @@ package graphql.execution.incremental
 import graphql.ExecutionResultImpl
 import graphql.execution.ResultPath
 import graphql.execution.pubsub.CapturingSubscriber
+import graphql.incremental.DeferPayload
 import graphql.incremental.DelayedIncrementalPartialResult
 import org.awaitility.Awaitility
 import org.reactivestreams.Publisher
@@ -291,6 +292,64 @@ class IncrementalCallStateDeferTest extends Specification {
         results[0].incremental[0].data["sibling"] == "Sibling"
         results[1].incremental[0].data["parent"] == "Parent"
         results[2].incremental[0].data["child"] == "Child"
+    }
+
+    def "a discarded child cannot terminate a sibling's stream"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def ancestor = new CompletableFuture<DeferPayload>()
+        def parent = new CompletableFuture<DeferPayload>()
+        def child = new CompletableFuture<DeferPayload>()
+        def sibling = new CompletableFuture<DeferPayload>()
+        def ancestorContext = new AlternativeCallContext()
+        def ancestorCall = Stub(DeferredFragmentCall) {
+            getAlternativeCallContext() >> ancestorContext
+            invoke() >> ancestor
+        }
+        def parentContext = new AlternativeCallContext()
+        def parentCall = Stub(DeferredFragmentCall) {
+            getAlternativeCallContext() >> parentContext
+            invoke() >> parent
+        }
+        incrementalCallState.enqueue(ancestorCall)
+        incrementalCallState.enqueue(parentCall, ancestorContext)
+        incrementalCallState.enqueue({ child } as IncrementalCall, parentContext)
+        incrementalCallState.enqueue({ sibling } as IncrementalCall)
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+        incrementalCallState.startDeferredCalls().subscribe(subscriber)
+
+        when:
+        parent.complete(DeferPayload.newDeferredItem().data(null).build())
+        child.completeExceptionally(new IllegalStateException("discarded"))
+        ancestor.complete(DeferPayload.newDeferredItem().data([value: "ancestor"]).build())
+        sibling.complete(DeferPayload.newDeferredItem().data([value: "sibling"]).build())
+
+        then:
+        subscriber.isCompleted()
+        assertResultsSizeAndHasNextRule(3, subscriber.events)
+        subscriber.events.collect { it.incremental[0].data } == [[value: "ancestor"], null, [value: "sibling"]]
+    }
+
+    def "a null parent skips queued and newly discovered descendants"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def parentContext = new AlternativeCallContext()
+        def parent = Stub(DeferredFragmentCall) {
+            getAlternativeCallContext() >> parentContext
+            invoke() >> CompletableFuture.completedFuture(DeferPayload.newDeferredItem().data(null).build())
+        }
+        def child = Mock(IncrementalCall)
+        incrementalCallState.enqueue(parent)
+        incrementalCallState.enqueue(child, parentContext)
+
+        when:
+        def results = startAndWaitCalls(incrementalCallState)
+        incrementalCallState.enqueue(child, parentContext)
+        incrementalCallState.startDrainingNow()
+
+        then:
+        0 * child.invoke()
+        assertResultsSizeAndHasNextRule(1, results)
     }
 
     def "call with an unregistered parent context is not blocked"() {
