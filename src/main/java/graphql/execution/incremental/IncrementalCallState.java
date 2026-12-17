@@ -43,33 +43,34 @@ public class IncrementalCallState {
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
-    @SuppressWarnings("FutureReturnValueIgnored")
     private void drainIncrementalCalls() {
-        IncrementalCall<? extends IncrementalPayload> incrementalCall = incrementalCalls.poll();
-
-        while (incrementalCall != null) {
-            IncrementalCall<? extends IncrementalPayload> currentCall = incrementalCall;
-            currentCall.invoke()
-                    .whenComplete((payload, exception) -> {
-                        if (exception != null) {
-                            publisher.get().offerError(exception);
-                            return;
-                        }
-
-                        // The assignment of `remainingCalls` and `publisher.offer` need to be synchronized to ensure
-                        // `hasNext` is `false` precisely on the last event offered to the publisher, and that parent
-                        // deferred fragments are always offered before their nested children.
-                        final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload));
-
-                        if (remainingCalls == 0) {
-                            publisher.get().noMoreData();
-                        } else {
-                            // Nested calls were added, let's try to drain the queue again.
-                            drainIncrementalCalls();
-                        }
-                    });
-            incrementalCall = incrementalCalls.poll();
+        IncrementalCall<? extends IncrementalPayload> call;
+        while ((call = incrementalCalls.poll()) != null) {
+            invoke(call, false);
         }
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored")
+    private void invoke(IncrementalCall<? extends IncrementalPayload> currentCall, boolean eager) {
+        currentCall.invoke()
+                .whenComplete((payload, exception) -> {
+                    if (exception != null) {
+                        publisher.get().offerError(exception);
+                        return;
+                    }
+
+                    // The assignment of `remainingCalls` and `publisher.offer` need to be synchronized to ensure
+                    // `hasNext` is `false` precisely on the last event offered to the publisher, and that parent
+                    // deferred fragments are always offered before their nested children.
+                    final int remainingCalls = publisherLock.callLocked(() -> onCallCompleted(currentCall, payload));
+
+                    if (remainingCalls == 0) {
+                        publisher.get().noMoreData();
+                    } else if (!eager) {
+                        // Only lazy execution needs to pick up nested calls here.
+                        drainIncrementalCalls();
+                    }
+                });
     }
 
     private int onCallCompleted(IncrementalCall<? extends IncrementalPayload> completedCall, IncrementalPayload payload) {
@@ -170,6 +171,15 @@ public class IncrementalCallState {
      */
     public Publisher<DelayedIncrementalPartialResult> startDeferredCalls() {
         return publisher.get();
+    }
+
+    public void startDrainingNow(Collection<IncrementalCall<? extends IncrementalPayload>> calls) {
+        // A nested eager start must not recursively invoke its parent's siblings.
+        for (IncrementalCall<? extends IncrementalPayload> call : calls) {
+            if (incrementalCalls.removeLastOccurrence(call)) {
+                invoke(call, true);
+            }
+        }
     }
 
     public void startDrainingNow() {

@@ -272,6 +272,35 @@ class IncrementalCallStateDeferTest extends Specification {
         results[2].incremental[0].data["a"] == "A"
     }
 
+    def "an eager call that fails synchronously leaves its siblings in the queue"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def failure = new IllegalStateException("failed to start")
+        def first = { throw failure } as IncrementalCall
+        def sibling = Mock(IncrementalCall)
+        incrementalCallState.enqueue([sibling, first])
+
+        when:
+        incrementalCallState.startDrainingNow([first, sibling])
+
+        then:
+        def error = thrown(IllegalStateException)
+        error == failure
+        0 * sibling.invoke()
+
+        when:
+        incrementalCallState.startDrainingNow()
+
+        then:
+        1 * sibling.invoke() >> new CompletableFuture()
+
+        when:
+        incrementalCallState.startDrainingNow([sibling])
+
+        then:
+        0 * sibling.invoke()
+    }
+
     def "child call is delivered after its parent call even when child completes first"() {
         given:
         def incrementalCallState = new IncrementalCallState()
