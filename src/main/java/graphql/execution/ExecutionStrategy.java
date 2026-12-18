@@ -1252,7 +1252,7 @@ public abstract class ExecutionStrategy {
     private static void addErrorToRightContext(GraphQLError error, ExecutionStrategyParameters parameters, ExecutionContext executionContext) {
         AlternativeCallContext alternativeCallContext = parameters.getAlternativeCallContext();
         if (alternativeCallContext != null) {
-            alternativeCallContext.addError(error);
+            alternativeCallContext.addError(parameters.getPath(), error);
         } else {
             executionContext.addError(error);
         }
@@ -1261,7 +1261,7 @@ public abstract class ExecutionStrategy {
     private static void addErrorsToRightContext(List<GraphQLError> errors, ExecutionStrategyParameters parameters, ExecutionContext executionContext) {
         AlternativeCallContext alternativeCallContext = parameters.getAlternativeCallContext();
         if (alternativeCallContext != null) {
-            alternativeCallContext.addErrors(errors);
+            alternativeCallContext.addErrors(parameters.getPath(), errors);
         } else {
             executionContext.addErrors(errors);
         }

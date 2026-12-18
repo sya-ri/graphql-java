@@ -1631,13 +1631,13 @@ class DeferExecutionSupportIntegrationTest extends Specification {
 
 
     private static ExecutionInput incrementalInput(String query = '{ posts { __typename ... @defer { id } } }', Map root = null,
-                                                   boolean capturePartialResults = false) {
+                                                   boolean capturePartialResults = false, boolean eagerStart = true) {
         return ExecutionInput.newExecutionInput()
                 .query(query)
                 .root(root)
                 .graphQLContext([
                         (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
-                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): eagerStart,
                         (CAPTURE_PARTIAL_RESULTS_ON_CANCEL)                       : capturePartialResults
                 ])
                 .build()
@@ -1936,6 +1936,48 @@ class DeferExecutionSupportIntegrationTest extends Specification {
         null    | "author { name }"
         [id: 0] | "summary"
         [id: 0] | "author { name }"
+    }
+
+    def "partial cancellation preserves the error of a shared field exactly once"() {
+        given:
+        def query = '''
+            {
+                slow
+                ... @defer(label: "first") { name id pending }
+                ... @defer(label: "second") { name }
+                ... @defer(label: "third") { name }
+                ... @defer(label: "other") { id }
+            }
+        '''
+        def slow = new CompletableFuture<String>()
+        def pending = new CompletableFuture<String>()
+        def input = incrementalInput(query, [slow: slow, pending: pending, id: 1], true)
+        def error = GraphqlErrorBuilder.newError().message("missing name").build()
+        DataFetcher name = { DataFetcherResult.newResult().error(error).build() }
+        def sdl = "type Query { slow: String name: String pending: String id: Int }"
+        def graphQL = TestUtil.graphQL(sdl, [Query: [name: name]]).build()
+
+        when:
+        def result = graphQL.executeAsync(input)
+        if (keepFirst) {
+            pending.complete("ready")
+        }
+        input.cancel()
+        def patches = getIncrementalResults(result.get(5, TimeUnit.SECONDS)).collect { it.incremental[0] }
+
+        then:
+        patches.find { it.label == "other" }.data == [id: 1]
+        def names = patches.findAll { it.data.containsKey("name") }
+        names*.label.sort() == (keepFirst ? ["first", "second", "third"] : ["second", "third"])
+        patches.findAll { it.errors }*.label == [keepFirst ? "first" : names.first().label]
+        patches.find { it.errors }.errors == [error.toSpecification()]
+
+        cleanup:
+        pending.complete("late")
+        slow.complete("late")
+
+        where:
+        keepFirst << [true, false]
     }
 
     def "cancellation keeps completed nested defers and discards only pending fields"() {
@@ -2354,6 +2396,102 @@ class DeferExecutionSupportIntegrationTest extends Specification {
 
         where:
         eagerStart << [false, true]
+    }
+
+    def "a null deferred parent discards its children without waiting for them"() {
+        given:
+        def required = new CompletableFuture<String>()
+        def content = new CompletableFuture<String>()
+        def sdl = "type Query { comment: Comment required: String! } type Comment { content: String }"
+        def query = '''
+            {
+                __typename
+                ... @defer(label: "parent") {
+                    comment { ... @defer(label: "child") { content } }
+                    required
+                }
+            }
+        '''
+        def input = incrementalInput(query, [required: required, comment: [content: content]], false, eagerStart)
+        def result = TestUtil.graphQL(sdl, [:]).build().executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        when:
+        if (childFirst) {
+            content.complete("discarded")
+        }
+        required.complete(null)
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [false]
+        def payload = subscriber.events[0].incremental[0]
+        payload.label == "parent"
+        payload.data == null
+        payload.errors*.path == [["required"]]
+
+        cleanup:
+        content.complete("discarded")
+
+        where:
+        eagerStart | childFirst
+        false      | true
+        false      | false
+        true       | true
+        true       | false
+    }
+
+    def "a shared field releases its nested defer when any parent delivers it"() {
+        given:
+        def sdl = '''
+            type Query { posts: [Post] first: String! second: String! }
+            type Post { id: Int text: String }
+        '''
+        def query = '''
+            {
+                __typename
+                ... @defer(label: "first") {
+                    shared: posts { id }
+                    shared: posts { __typename }
+                    first
+                }
+                ... @defer(label: "second") {
+                    shared: posts { ... @defer(label: "child") { text } }
+                    second
+                }
+            }
+        '''
+        def first = new CompletableFuture<String>()
+        def graphQL = TestUtil.graphQL(sdl, [:]).build()
+        def root = [posts: [[id: 1, text: "hello"]], first: first, second: second]
+        def input = incrementalInput(query, root, false, eagerStart)
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = graphQL.execute(input) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        subscriber.events.collect { it.incremental[0].label } == (second ? ["second", "child"] : ["second"])
+        if (second) {
+            assert subscriber.events[1].incremental[0].toSpecification() == [path: ["shared", 0], label: "child", data: [text: "hello"]]
+        }
+
+        when:
+        first.complete(null)
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == (second ? [true, true, false] : [true, false])
+        subscriber.events.last().incremental[0].label == "first"
+
+        where:
+        eagerStart | second
+        false      | "ok"
+        true       | "ok"
+        false      | null
+        true       | null
     }
 
     def "deeply nested defers are delivered in parent-before-child order when inner resolves faster"() {

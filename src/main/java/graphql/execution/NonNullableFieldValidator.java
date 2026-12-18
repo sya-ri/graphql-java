@@ -51,7 +51,7 @@ public class NonNullableFieldValidator {
                 NonNullableFieldWasNullException nonNullException = new NonNullableFieldWasNullException(executionStepInfo, path);
                 final GraphQLError error = new NonNullableFieldWasNullError(nonNullException);
                 if(parameters.getAlternativeCallContext() != null) {
-                    parameters.getAlternativeCallContext().addError(error);
+                    parameters.getAlternativeCallContext().addError(path, error);
                 } else {
                     executionContext.addError(error, path);
                 }

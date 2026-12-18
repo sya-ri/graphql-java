@@ -18,11 +18,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -47,7 +46,7 @@ public class IncrementalCallState {
     private final Deque<IncrementalCall<? extends IncrementalPayload>> incrementalCalls = new ConcurrentLinkedDeque<>();
     private int pendingCalls;
     private final LockKit.ReentrantLock publisherLock = new LockKit.ReentrantLock();
-    private final Set<AlternativeCallContext> activeParents = new LinkedHashSet<>();
+    private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> childrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, AlternativeCallContext> callParents = new LinkedHashMap<>();
     private final Map<AlternativeCallContext, List<Pair<@Nullable AlternativeCallContext, IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
 
@@ -57,6 +56,7 @@ public class IncrementalCallState {
     private @Nullable Deque<IncrementalPayload> readyToPublish;
     private volatile @Nullable CompletableFuture<Void> cancellationFuture;
     private Map<List<Object>, List<ResultPath>> incompleteObjects = Collections.emptyMap();
+    private Map<IncrementalPayload, AlternativeCallContext> sharedResults = Collections.emptyMap();
     private @Nullable Throwable failureBeforeCancellation;
     private @Nullable Throwable terminalFailure;
     private volatile boolean stopped;
@@ -64,7 +64,7 @@ public class IncrementalCallState {
     @SuppressWarnings("FutureReturnValueIgnored")
     private void invoke(IncrementalCall<? extends IncrementalPayload> currentCall, boolean eager) {
         AlternativeCallContext parentContext = publisherLock.callLocked(() -> callParents.remove(currentCall));
-        if (stopped) {
+        if (shouldSkip(parentContext)) {
             return;
         }
         CompletableFuture<? extends IncrementalPayload> future;
@@ -72,14 +72,17 @@ public class IncrementalCallState {
             future = currentCall.invoke();
         } catch (Throwable failure) {
             if (!eager && subscribed) {
-                onCallFailed(failure);
+                onCallFailed(failure, parentContext);
+                return;
+            }
+            if (publisherLock.callLocked(() -> shouldSkip(parentContext))) {
                 return;
             }
             throw failure;
         }
         future.whenComplete((payload, exception) -> {
             if (exception != null) {
-                onCallFailed(exception);
+                onCallFailed(exception, parentContext);
                 return;
             }
 
@@ -99,16 +102,20 @@ public class IncrementalCallState {
         }
     }
 
-    private void onCallFailed(Throwable exception) {
+    private boolean shouldSkip(@Nullable AlternativeCallContext parent) {
+        return stopped || parent != null && parent.isDiscarded();
+    }
+
+    private void onCallFailed(Throwable exception, @Nullable AlternativeCallContext parentContext) {
         Throwable cause = exception instanceof CompletionException && cancellationFuture != null ? exception.getCause() : exception;
-        boolean publishError = publisherLock.callLocked(() -> recordFailure(exception, cause instanceof AbortExecutionException));
+        boolean publishError = publisherLock.callLocked(() -> recordFailure(exception, cause instanceof AbortExecutionException, parentContext));
         if (publishError) {
             assertNotNull(publisher).offerError(exception);
         }
     }
 
-    private boolean recordFailure(Throwable exception, boolean aborted) {
-        if (stopped) {
+    private boolean recordFailure(Throwable exception, boolean aborted, @Nullable AlternativeCallContext parentContext) {
+        if (shouldSkip(parentContext)) {
             return false;
         }
         terminalFailure = exception;
@@ -128,12 +135,15 @@ public class IncrementalCallState {
             IncrementalPayload payload,
             @Nullable AlternativeCallContext parentContext
     ) {
-        if (stopped) {
+        if (shouldSkip(parentContext)) {
             return null;
         }
         AlternativeCallContext context = completedCall instanceof DeferredFragmentCall deferred
                 ? deferred.getAlternativeCallContext() : null;
-        if (parentContext != null && activeParents.contains(parentContext)) {
+        if (context != null && ((DeferPayload) payload).getData() == null) {
+            discardChildren(context);
+        }
+        if (parentContext != null && parentContext.isPending()) {
             readyChildrenByParent.computeIfAbsent(parentContext, key -> new ArrayList<>()).add(pair(context, payload));
             return null;
         }
@@ -148,7 +158,8 @@ public class IncrementalCallState {
         queueResult(context, payload, toRelease);
         while (!toRelease.isEmpty()) {
             AlternativeCallContext parent = toRelease.remove();
-            activeParents.remove(parent);
+            parent.release();
+            childrenByParent.remove(parent);
             List<Pair<@Nullable AlternativeCallContext, IncrementalPayload>> children = readyChildrenByParent.remove(parent);
             if (children != null) {
                 children.forEach(child -> queueResult(child.first, child.second, toRelease));
@@ -185,16 +196,62 @@ public class IncrementalCallState {
                 .build();
     }
 
+    private void discardChildren(AlternativeCallContext parent) {
+        // Account for all descendants before computing hasNext, including calls still in flight.
+        Deque<AlternativeCallContext> toDiscard = new ArrayDeque<>();
+        toDiscard.add(parent);
+        for (AlternativeCallContext field : parent.getSharedFields()) {
+            boolean lastParent = field.removeParent();
+            if (lastParent) {
+                toDiscard.add(field);
+            }
+        }
+        while (!toDiscard.isEmpty()) {
+            discardChildren(toDiscard.remove(), toDiscard);
+        }
+    }
+
+    private void discardChildren(AlternativeCallContext context, Deque<AlternativeCallContext> toDiscard) {
+        context.discard();
+        readyChildrenByParent.remove(context);
+        List<IncrementalCall<? extends IncrementalPayload>> children = childrenByParent.remove(context);
+        if (children == null) {
+            return;
+        }
+        pendingCalls -= children.size();
+        for (IncrementalCall<? extends IncrementalPayload> child : children) {
+            if (child instanceof DeferredFragmentCall deferred) {
+                // All fragments sharing a nested field lost the same ancestor, including those not yet enqueued.
+                AlternativeCallContext childContext = deferred.getAlternativeCallContext();
+                toDiscard.add(childContext);
+                toDiscard.addAll(childContext.getSharedFields());
+            }
+        }
+    }
+
     private void queueResult(
             @Nullable AlternativeCallContext context,
             IncrementalPayload payload,
             Deque<AlternativeCallContext> toRelease
     ) {
         assertNotNull(readyToPublish).add(payload);
-        if (context == null) {
+        if (context == null || context.isDiscarded()) {
             return;
         }
         toRelease.add(context);
+        boolean hasSharedErrors = false;
+        for (AlternativeCallContext field : context.getSharedFields()) {
+            toRelease.add(field);
+            if (cancellationFuture != null && !field.getErrors().isEmpty()) {
+                hasSharedErrors = true;
+            }
+        }
+        if (hasSharedErrors) {
+            if (sharedResults.isEmpty()) {
+                sharedResults = new IdentityHashMap<>();
+            }
+            sharedResults.put(payload, context);
+        }
     }
 
     public void enqueue(IncrementalCall<? extends IncrementalPayload> incrementalCall) {
@@ -205,15 +262,18 @@ public class IncrementalCallState {
             IncrementalCall<? extends IncrementalPayload> incrementalCall,
             @Nullable AlternativeCallContext parentContext
     ) {
+        AlternativeCallContext parent = parentContext != null && incrementalCall instanceof DeferredFragmentCall deferred
+                ? parentContext.getDeliveryParent(deferred.getPath()) : parentContext;
         publisherLock.runLocked(() -> {
-            if (stopped) {
+            if (shouldSkip(parent)) {
                 return;
             }
-            if (incrementalCall instanceof DeferredFragmentCall) {
-                activeParents.add(((DeferredFragmentCall) incrementalCall).getAlternativeCallContext());
+            if (incrementalCall instanceof DeferredFragmentCall deferred) {
+                deferred.getAlternativeCallContext().registerParent();
             }
-            if (parentContext != null && activeParents.contains(parentContext)) {
-                callParents.put(incrementalCall, parentContext);
+            if (parent != null && parent.isPending()) {
+                callParents.put(incrementalCall, parent);
+                childrenByParent.computeIfAbsent(parent, key -> new ArrayList<>()).add(incrementalCall);
             }
             incrementalCallsDetected = true;
             incrementalCalls.offer(incrementalCall);
@@ -315,6 +375,7 @@ public class IncrementalCallState {
             return target;
         } finally {
             incompleteObjects = Collections.emptyMap();
+            sharedResults = Collections.emptyMap();
         }
     }
 
@@ -331,6 +392,7 @@ public class IncrementalCallState {
         if (stopped && terminalFailure == null) {
             return completed;
         }
+        sharedResults = Collections.emptyMap();
         if (terminalFailure != null) {
             stopPendingCalls();
             incompleteObjects = Collections.emptyMap();
@@ -358,7 +420,7 @@ public class IncrementalCallState {
     private void stopPendingCalls() {
         stopped = true;
         incrementalCalls.clear();
-        activeParents.clear();
+        childrenByParent.clear();
         callParents.clear();
         readyChildrenByParent.clear();
     }
@@ -369,6 +431,7 @@ public class IncrementalCallState {
         }
         List<IncrementalPayload> retained = new ArrayList<>(completed.size());
         Map<List<Object>, Object> parents = new LinkedHashMap<>();
+        Map<AlternativeCallContext, AlternativeCallContext> recipients = new LinkedHashMap<>();
         for (IncrementalPayload payload : completed) {
             List<Object> path = payload.getPath();
             if (!hasValueAtPath(initialData, path, 0, parents)) {
@@ -380,6 +443,16 @@ public class IncrementalCallState {
             }
             retained.add(payload);
             registerParents(path, fields, parents);
+            AlternativeCallContext fragment = sharedResults.get(payload);
+            if (fragment != null) {
+                fragment.registerErrorRecipients(recipients);
+            }
+        }
+        if (!recipients.isEmpty()) {
+            retained.replaceAll(payload -> {
+                AlternativeCallContext fragment = sharedResults.get(payload);
+                return fragment == null ? payload : fragment.restoreSharedErrors((DeferPayload) payload, recipients);
+            });
         }
         return retained;
     }
@@ -431,7 +504,7 @@ public class IncrementalCallState {
             if (calls == null) {
                 throw e;
             }
-            onCallFailed(e);
+            onCallFailed(e, null);
             // Let the execution strategy return the fields it already has on cancellation.
             if (!isCancellingInitialResult()) {
                 throw e;
