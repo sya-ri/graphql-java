@@ -3,10 +3,13 @@ package graphql.execution.incremental;
 import graphql.GraphQLError;
 import graphql.Internal;
 import graphql.VisibleForTesting;
+import graphql.execution.ResultPath;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+
+import static graphql.Assert.assertNotNull;
 
 /**
  * Contains data relevant to the execution of a {@link DeferredFragmentCall} and Subscription events.
@@ -44,6 +47,14 @@ public class AlternativeCallContext {
         return fields;
     }
 
+
+    // Find the deferred field even when a child is nested under list elements.
+    public ResultPath getFieldPath(ResultPath path) {
+        while (path.isListSegment() || path.getLevel() > startLevel) {
+            path = assertNotNull(path.getParent());
+        }
+        return path;
+    }
 
     public void addErrors(List<GraphQLError> errors) {
         this.errors.addAll(errors);

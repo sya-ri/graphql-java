@@ -10,7 +10,6 @@ import graphql.ExecutionResultImpl;
 import graphql.GraphQL;
 import graphql.GraphQLContext;
 import graphql.GraphQLError;
-import graphql.GraphQLUnusualConfiguration;
 import graphql.GraphQLException;
 import graphql.Internal;
 import graphql.Profiler;
@@ -50,6 +49,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 import static graphql.Directives.EXPERIMENTAL_DISABLE_ERROR_PROPAGATION_DIRECTIVE_DEFINITION;
+import static graphql.GraphQLUnusualConfiguration.CancellationConfig.CANCELLATION_FUTURE_KEY;
+import static graphql.GraphQLUnusualConfiguration.CancellationConfig.CAPTURE_PARTIAL_RESULTS_ON_CANCEL;
 import static graphql.execution.ExecutionContextBuilder.newExecutionContextBuilder;
 import static graphql.execution.ExecutionStepInfo.newExecutionStepInfo;
 import static graphql.execution.ExecutionStrategyParameters.newParameters;
@@ -147,9 +148,8 @@ public class Execution {
 
         // When partial results on cancel is enabled, store the cancellation future in the context
         // so that Async.Many#await(GraphQLContext) can race against it
-        if (graphQLContext.getBoolean(GraphQLUnusualConfiguration.CancellationConfig.CAPTURE_PARTIAL_RESULTS_ON_CANCEL)) {
-            graphQLContext.put(GraphQLUnusualConfiguration.CancellationConfig.CANCELLATION_FUTURE_KEY,
-                    executionInput.getCancellationFuture());
+        if (graphQLContext.getBoolean(CAPTURE_PARTIAL_RESULTS_ON_CANCEL)) {
+            graphQLContext.put(CANCELLATION_FUTURE_KEY, executionInput.getCancellationFuture());
         }
 
         InstrumentationExecutionParameters parameters = new InstrumentationExecutionParameters(
@@ -212,10 +212,15 @@ public class Execution {
                 .graphQLContext(graphQLContext)
                 .build();
 
+        boolean incrementalSupport = executionContext.hasIncrementalSupport();
+        if (incrementalSupport && graphQLContext.getBoolean(CAPTURE_PARTIAL_RESULTS_ON_CANCEL)) {
+            // Instrumentation can replace the input. Use the signal checked by possibleCancellation.
+            executionContext.getIncrementalCallState().enablePartialResults(executionContext.getEngineRunningState().getCancellationFuture());
+        }
         MergedSelectionSet fields = fieldCollector.collectFields(
                 collectorParameters,
                 operationDefinition.getSelectionSet(),
-                executionContext.hasIncrementalSupport()
+                incrementalSupport
         );
 
         ResultPath path = ResultPath.rootPath();
@@ -239,6 +244,7 @@ public class Execution {
             executionContext.setDataLoaderDispatcherStrategy(dataLoaderDispatchStrategy);
             result = executionStrategy.execute(executionContext, parameters);
         } catch (NonNullableFieldWasNullException e) {
+            executionContext.getIncrementalCallState().onInitialResult();
             // this means it was non-null types all the way from an offending non-null type
             // up to the root object type and there was a null value somewhere.
             //
@@ -276,7 +282,10 @@ public class Execution {
             if (!incrementalCallState.getIncrementalCallsDetected() || !er.isDataPresent()) {
                 return er;
             }
-            Publisher<DelayedIncrementalPartialResult> publisher = incrementalCallState.startDeferredCalls();
+            Publisher<DelayedIncrementalPartialResult> publisher = incrementalCallState.startDeferredCalls(er.getData());
+            if (publisher == null) {
+                return er;
+            }
             InstrumentationReactiveResultsParameters parameters = new InstrumentationReactiveResultsParameters(executionContext, InstrumentationReactiveResultsParameters.ResultType.DEFER);
             InstrumentationContext<Void> ctx = nonNullCtx(executionContext.getInstrumentation().beginReactiveResults(parameters, executionContext.getInstrumentationState()));
             ctx.onDispatched();

@@ -3,7 +3,9 @@ package graphql.execution.incremental;
 import com.google.common.collect.ImmutableList;
 import graphql.Internal;
 import graphql.execution.AbortExecutionException;
+import graphql.execution.ResultPath;
 import graphql.execution.reactive.SingleSubscriberPublisher;
+import graphql.incremental.DeferPayload;
 import graphql.incremental.DelayedIncrementalPartialResult;
 import graphql.incremental.IncrementalPayload;
 import graphql.util.LockKit;
@@ -22,9 +24,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedDeque;
 
 import static graphql.Assert.assertNotNull;
+import static graphql.collect.ImmutableKit.addToList;
 import static graphql.incremental.DelayedIncrementalPartialResultImpl.newIncrementalExecutionResult;
 import static graphql.util.Pair.pair;
 
@@ -47,9 +51,13 @@ public class IncrementalCallState {
     private final Map<IncrementalCall<? extends IncrementalPayload>, AlternativeCallContext> callParents = new LinkedHashMap<>();
     private final Map<AlternativeCallContext, List<Pair<@Nullable AlternativeCallContext, IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
 
+    private boolean publisherRequested;
     private volatile @Nullable SingleSubscriberPublisher<DelayedIncrementalPartialResult> publisher;
     // A completed list item can precede both later calls and the parent data in the initial result.
     private @Nullable Deque<IncrementalPayload> readyToPublish;
+    private volatile @Nullable CompletableFuture<Void> cancellationFuture;
+    private Map<List<Object>, List<ResultPath>> incompleteObjects = Collections.emptyMap();
+    private @Nullable Throwable failureBeforeCancellation;
     private @Nullable Throwable terminalFailure;
     private volatile boolean stopped;
 
@@ -92,18 +100,22 @@ public class IncrementalCallState {
     }
 
     private void onCallFailed(Throwable exception) {
-        boolean publishError = publisherLock.callLocked(() -> recordFailure(exception));
+        Throwable cause = exception instanceof CompletionException && cancellationFuture != null ? exception.getCause() : exception;
+        boolean publishError = publisherLock.callLocked(() -> recordFailure(exception, cause instanceof AbortExecutionException));
         if (publishError) {
             assertNotNull(publisher).offerError(exception);
         }
     }
 
-    private boolean recordFailure(Throwable exception) {
+    private boolean recordFailure(Throwable exception, boolean aborted) {
         if (stopped) {
             return false;
         }
         terminalFailure = exception;
         if (publisher == null) {
+            if (cancellationFuture != null && !(aborted && isCancellingInitialResult())) {
+                failureBeforeCancellation = exception;
+            }
             return false;
         }
         // Deliver an error after any successful results already waiting on the subscriber.
@@ -240,28 +252,98 @@ public class IncrementalCallState {
         return incrementalCallsDetected;
     }
 
-    public Publisher<DelayedIncrementalPartialResult> startDeferredCalls() {
-        return publisherLock.callLocked(this::startPublisher);
+    public void enablePartialResults(CompletableFuture<Void> cancellationFuture) {
+        this.cancellationFuture = cancellationFuture;
     }
 
-    private SingleSubscriberPublisher<DelayedIncrementalPartialResult> startPublisher() {
-        if (publisher != null) {
+    public boolean isCancellingInitialResult() {
+        CompletableFuture<Void> cancellation = cancellationFuture;
+        return cancellation != null && cancellation.isDone();
+    }
+
+    public void markIncomplete(AlternativeCallContext call, ResultPath path) {
+        publisherLock.runLocked(() -> {
+            if (stopped || !isCancellingInitialResult()) {
+                return;
+            }
+            if (incompleteObjects.isEmpty()) {
+                incompleteObjects = new LinkedHashMap<>();
+            }
+            List<Object> field = call.getFieldPath(path).toList();
+            incompleteObjects.computeIfAbsent(field, key -> new ArrayList<>()).add(path);
+        });
+    }
+
+    // The execution strategy still checks cancellation unless partial capture has already
+    // committed a successful result. A later completion hook must not change that decision.
+    public boolean onInitialResult() {
+        if (cancellationFuture == null) {
+            return true;
+        }
+        return publisherLock.callLocked(() -> {
+            if (isCancellingInitialResult()) {
+                // Keep the cancellation visible to eager calls while the initial response is built.
+                stopPendingCalls();
+                terminalFailure = failureBeforeCancellation;
+            } else {
+                cancellationFuture = null;
+            }
+            return stopped;
+        });
+    }
+
+    public Publisher<DelayedIncrementalPartialResult> startDeferredCalls() {
+        return assertNotNull(startDeferredCalls(null));
+    }
+
+    public @Nullable Publisher<DelayedIncrementalPartialResult> startDeferredCalls(@Nullable Object initialData) {
+        Collection<IncrementalPayload> snapshot = publisherLock.callLocked(this::startPublisher);
+        if (snapshot == null) {
             return publisher;
         }
+
+        // Cancellation stopped further publication. Inspect user-provided response maps outside the lock.
+        try {
+            snapshot = filterCancelledResults(initialData, snapshot);
+            if (snapshot.isEmpty()) {
+                return null;
+            }
+            pendingCalls = snapshot.size();
+            SingleSubscriberPublisher<DelayedIncrementalPartialResult> target = new SingleSubscriberPublisher<>();
+            publishCompleted(target, snapshot);
+            publisher = target;
+            return target;
+        } finally {
+            incompleteObjects = Collections.emptyMap();
+        }
+    }
+
+    // Only partial cancellation needs the initial data to decide which payloads can be sent.
+    private @Nullable Collection<IncrementalPayload> startPublisher() {
+        // A cancelled request may have no surviving payloads and therefore no publisher.
+        if (publisherRequested) {
+            return null;
+        }
+        publisherRequested = true;
+        cancellationFuture = null;
         Collection<IncrementalPayload> completed = readyToPublish == null ? Collections.emptyList() : readyToPublish;
         readyToPublish = null;
+        if (stopped && terminalFailure == null) {
+            return completed;
+        }
         if (terminalFailure != null) {
             stopPendingCalls();
+            incompleteObjects = Collections.emptyMap();
             publisher = new SingleSubscriberPublisher<>();
             publisher.offerError(terminalFailure);
-            return publisher;
+            return null;
         }
         publisher = new SingleSubscriberPublisher<>(() -> {
             subscribed = true;
             startDrainingNow();
         });
         publishCompleted(publisher, completed);
-        return publisher;
+        return null;
     }
 
     private void publishCompleted(SingleSubscriberPublisher<DelayedIncrementalPartialResult> target, Collection<IncrementalPayload> completed) {
@@ -281,6 +363,61 @@ public class IncrementalCallState {
         readyChildrenByParent.clear();
     }
 
+    private Collection<IncrementalPayload> filterCancelledResults(@Nullable Object initialData, Collection<IncrementalPayload> completed) {
+        if (initialData == null) {
+            return Collections.emptyList();
+        }
+        List<IncrementalPayload> retained = new ArrayList<>(completed.size());
+        Map<List<Object>, Object> parents = new LinkedHashMap<>();
+        for (IncrementalPayload payload : completed) {
+            List<Object> path = payload.getPath();
+            if (!hasValueAtPath(initialData, path, 0, parents)) {
+                continue;
+            }
+            Map<?, ?> fields = payload instanceof DeferPayload defer && defer.getData() instanceof Map<?, ?> data ? data : Collections.emptyMap();
+            if (!incompleteObjects.isEmpty() && hasIncompleteObject(path, fields)) {
+                continue;
+            }
+            retained.add(payload);
+            registerParents(path, fields, parents);
+        }
+        return retained;
+    }
+
+    // A nested defer can target an object or list introduced by an earlier patch.
+    private void registerParents(List<Object> path, Map<?, ?> fields, Map<List<Object>, Object> parents) {
+        fields.forEach((field, value) -> {
+            if (value instanceof Map<?, ?> || value instanceof List<?>) {
+                parents.put(addToList(path, field), value);
+            }
+        });
+    }
+
+    private boolean hasIncompleteObject(List<Object> path, Map<?, ?> fields) {
+        // A dropped fetch matters only if its object survived non-null propagation.
+        for (Object field : fields.keySet()) {
+            List<ResultPath> missing = incompleteObjects.get(addToList(path, field));
+            if (missing != null && missing.stream().anyMatch(missingPath -> hasValueAtPath(fields, missingPath.toList(), path.size(), Collections.emptyMap()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasValueAtPath(@Nullable Object data, List<Object> path, int start, Map<List<Object>, Object> parents) {
+        for (int i = start; i < path.size(); i++) {
+            Object segment = path.get(i);
+            if (data instanceof Map<?, ?> fields) {
+                data = fields.containsKey(segment) ? fields.get(segment) : parents.get(path.subList(0, i + 1));
+            } else if (segment instanceof Integer index && data instanceof List<?> list && index >= 0 && index < list.size()) {
+                data = list.get(index);
+            } else {
+                return false;
+            }
+        }
+        return data != null;
+    }
+
     public void startDrainingNow() {
         drainIncrementalCalls(null);
     }
@@ -295,7 +432,10 @@ public class IncrementalCallState {
                 throw e;
             }
             onCallFailed(e);
-            throw e;
+            // Let the execution strategy return the fields it already has on cancellation.
+            if (!isCancellingInitialResult()) {
+                throw e;
+            }
         } finally {
             drains.pop();
             if (drains.isEmpty()) {

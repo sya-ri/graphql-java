@@ -229,6 +229,102 @@ class IncrementalCallStateDeferTest extends Specification {
         results[0].incremental[0].data["c"] == "C"
     }
 
+    def "partial cancellation keeps only completed calls for surviving list elements"() {
+        given:
+        def state = new IncrementalCallState()
+        def cancellation = new CompletableFuture<Void>()
+        state.enablePartialResults(cancellation)
+        def pending = new CompletableFuture<DeferPayload>()
+        def failure = new CompletableFuture<DeferPayload>()
+        def kept = DeferPayload.newDeferredItem().path(["posts", 0]).data([comments: [[id: 1]]]).build()
+        def child = DeferPayload.newDeferredItem().path(["posts", 0, "comments", 0]).data(null).build()
+        def custom = Mock(graphql.incremental.IncrementalPayload) {
+            getPath() >> ["posts", 0]
+        }
+        state.enqueue({ CompletableFuture.completedFuture(kept) } as IncrementalCall)
+        state.enqueue({ CompletableFuture.completedFuture(child) } as IncrementalCall)
+        state.enqueue({ CompletableFuture.completedFuture(custom) } as IncrementalCall)
+        [["posts", 1], ["posts", 2], ["posts", -1], ["missing", 0], ["posts", 0, "comments", 0, "author"]].each { path ->
+            def dropped = DeferPayload.newDeferredItem().path(path).data([name: "missing"]).build()
+            state.enqueue({ CompletableFuture.completedFuture(dropped) } as IncrementalCall)
+        }
+        state.enqueue({ pending } as IncrementalCall)
+        state.enqueue({
+            cancellation.complete(null)
+            state.onInitialResult()
+            failure
+        } as IncrementalCall)
+        def skipped = Mock(IncrementalCall)
+        state.enqueue(skipped)
+
+        when:
+        state.startDrainingNow()
+        state.schedule([skipped], null, true)
+        failure.completeExceptionally(new IllegalStateException("too late"))
+        state.markIncomplete(new AlternativeCallContext(2, 1), ResultPath.parse("/posts[0]/comments[0]"))
+        def publisher = state.startDeferredCalls([posts: [[id: 1], null]])
+        pending.complete(kept)
+        state.enqueue(skipped)
+        def results = subscribeAndWaitCalls(publisher)
+
+        then:
+        0 * skipped.invoke()
+        assertResultsSizeAndHasNextRule(3, results)
+        results*.incremental == [[kept], [child], [custom]]
+    }
+
+    def "repeated access does not start a publisher for a discarded patch"() {
+        given:
+        def state = new IncrementalCallState()
+        def cancellation = new CompletableFuture<Void>()
+        state.enablePartialResults(cancellation)
+        def payload = DeferPayload.newDeferredItem().path(["post"]).data([id: 1]).build()
+        state.enqueue({ CompletableFuture.completedFuture(payload) } as IncrementalCall)
+        state.startDrainingNow()
+
+        when:
+        cancellation.complete(null)
+        state.onInitialResult()
+        def publisher = state.startDeferredCalls([post: null])
+
+        then:
+        publisher == null
+        state.startDeferredCalls([post: null]) == publisher
+    }
+
+    def "partial result capture preserves unrelated deferred failures"() {
+        given:
+        def state = new IncrementalCallState()
+        def cancellation = new CompletableFuture<Void>()
+        state.enablePartialResults(cancellation)
+        def abort = new AbortExecutionException("cancelled")
+        state.enqueue({ CompletableFuture.failedFuture(failure) } as IncrementalCall)
+        state.enqueue({
+            if (!partial) {
+                state.onInitialResult()
+            }
+            cancellation.complete(null)
+            CompletableFuture.failedFuture(abort)
+        } as IncrementalCall)
+
+        when:
+        state.startDrainingNow()
+        if (partial) {
+            state.onInitialResult()
+        }
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+        state.startDeferredCalls([id: 1]).subscribe(subscriber)
+
+        then:
+        subscriber.throwable == (partial ? failure : abort)
+
+        where:
+        partial | failure
+        true    | new AbortExecutionException("budget exceeded")
+        true    | new IllegalStateException("failed")
+        false   | new AbortExecutionException("budget exceeded")
+    }
+
     def "you can cancel the subscription"() {
         given:
         def incrementalCallState = new IncrementalCallState()
