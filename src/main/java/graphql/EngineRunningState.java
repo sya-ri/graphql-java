@@ -175,6 +175,10 @@ public class EngineRunningState {
         this.executionId = executionInput.getExecutionIdNonNull();
     }
 
+    public CompletableFuture<Void> getCancellationFuture() {
+        return executionInput.getCancellationFuture();
+    }
+
     private void changeOfState(EngineRunningObserver.RunningState runningState) {
         if (engineRunningObserver != null) {
             engineRunningObserver.runningStateChanged(executionId, graphQLContext, runningState);

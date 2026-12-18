@@ -2,6 +2,7 @@ package graphql.execution.incremental
 
 import com.google.common.collect.Iterables
 import graphql.Directives
+import graphql.ErrorType
 import graphql.ExecutionInput
 import graphql.ExecutionResult
 import graphql.ExperimentalApi
@@ -9,7 +10,11 @@ import graphql.GraphQL
 import graphql.GraphqlErrorBuilder
 import graphql.GraphQLContext
 import graphql.TestUtil
+import graphql.execution.AbortExecutionException
 import graphql.execution.DataFetcherResult
+import graphql.execution.NonNullableFieldWasNullException
+import graphql.execution.ResponseMapFactory
+import graphql.execution.instrumentation.SimplePerformantInstrumentation
 import graphql.execution.pubsub.CapturingSubscriber
 import graphql.incremental.DelayedIncrementalPartialResult
 import graphql.incremental.IncrementalExecutionResult
@@ -32,6 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+import static graphql.GraphQLUnusualConfiguration.CancellationConfig.CAPTURE_PARTIAL_RESULTS_ON_CANCEL
 import static graphql.schema.idl.TypeRuntimeWiring.newTypeWiring
 
 class DeferExecutionSupportIntegrationTest extends Specification {
@@ -1624,6 +1630,408 @@ class DeferExecutionSupportIntegrationTest extends Specification {
     }
 
 
+    private static ExecutionInput incrementalInput(String query = '{ posts { __typename ... @defer { id } } }', Map root = null,
+                                                   boolean capturePartialResults = false, boolean eagerStart = true) {
+        return ExecutionInput.newExecutionInput()
+                .query(query)
+                .root(root)
+                .graphQLContext([
+                        (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): eagerStart,
+                        (CAPTURE_PARTIAL_RESULTS_ON_CANCEL)                       : capturePartialResults
+                ])
+                .build()
+    }
+
+    def "only the last list item ends an eagerly started defer"() {
+        when:
+        def results = getIncrementalResults(graphQL.execute(incrementalInput()))
+
+        then:
+        results*.hasNext == [true, true, false]
+        results.collect { it.incremental[0].data.id }.sort() == ["1001", "1002", "1003"]
+    }
+
+    def "an eager result stays open while a later list item is pending"() {
+        given:
+        def secondId = new CompletableFuture<String>()
+        def testGraphQL = TestUtil.graphQL("type Query { posts: [Post] } type Post { id: ID! }", [:]).build()
+        def input = incrementalInput('{ posts { __typename ... @defer { id } } }', [posts: [[id: "1001"], [id: secondId]]])
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        subscriber.events*.hasNext() == [true]
+        !subscriber.isDone().get()
+
+        when:
+        secondId.complete("1002")
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [true, false]
+        subscriber.events.collect { it.incremental[0].data.id } == ["1001", "1002"]
+    }
+
+    def "aborting a later eager call does not leave an open incremental result"() {
+        given:
+        int started = 0
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> { parameters, state ->
+                if (++started == 2) {
+                    parameters.executionContext.executionInput.cancel()
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+
+        when:
+        def result = testGraphQL.executeAsync(incrementalInput()).get(5, TimeUnit.SECONDS)
+
+        then:
+        started == 2
+        result.errors*.errorType == [ErrorType.ExecutionAborted]
+        !(result instanceof IncrementalExecutionResult)
+    }
+
+    def "an abort in a nested eager call reaches the subscriber when initial data is present"() {
+        given:
+        int started = 0
+        def abort = new AbortExecutionException("stop")
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> {
+                if (++started == failAt) {
+                    throw abort
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(incrementalInput(query)).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        result.data.__typename == "Query"
+        subscriber.subscription != null
+        subscriber.isCompletedExceptionally()
+        (subscriber.throwable.cause ?: subscriber.throwable) == abort
+
+        where:
+        failAt | query
+        1      | '{ __typename postById(id: "1001") { latestComment { __typename ... @defer { title } } } }'
+        2      | '{ __typename ... @defer { postById(id: "1001") { __typename ... @defer { id } } } }'
+        3      | '{ __typename ... @defer { postById(id: "1001") { ... @defer(label: "a") { id } ... @defer(label: "b") { other: id } } } }'
+    }
+
+    def "cancelling between eager calls preserves the initial data and the completed patch"() {
+        given:
+        def input = incrementalInput('{ fast ... @defer { a: slow } ... @defer { b: slow } }', [fast: "ready"], true)
+        DataFetcher slow = {
+            input.cancel()
+            value
+        }
+        def graphQL = TestUtil.graphQL("type Query { fast: String slow: $type }", [Query: [slow: slow]]).build()
+
+        when:
+        def result = graphQL.executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        def patches = getIncrementalResults(result)
+
+        then:
+        result.data == [fast: "ready"]
+        result.errors*.errorType == [ErrorType.ExecutionAborted]
+        patches*.hasNext == [false]
+        patches[0].incremental[0].data.values().toList() == [value]
+
+        where:
+        type       | value
+        "String"   | "first"
+        "[String]" | ["first", null]
+    }
+
+    def "only a cancellation after the initial response can produce a partial deferred object"() {
+        given:
+        def sdl = "type Query { slow: Int author: Author authors: [Author] } type Author { name: String }"
+        def graphQL = TestUtil.graphQL(sdl, [:]).build()
+        def slow = new CompletableFuture<Integer>()
+        def author = new CompletableFuture<Object>()
+        def name = new CompletableFuture<String>()
+        def query = "{ slow ... @defer { $field { name } } }"
+        def input = incrementalInput(query, [slow: slow, (field): author], true)
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = graphQL.executeAsync(input)
+        author.complete(field == "author" ? [name: name] : [[name: name], [name: name]])
+        if (afterInitial) {
+            slow.complete(1)
+            result.get(5, TimeUnit.SECONDS).incrementalItemPublisher.subscribe(subscriber)
+        }
+        input.cancel()
+        def initial = result.get(5, TimeUnit.SECONDS)
+
+        then:
+        if (afterInitial) {
+            assert subscriber.isCompleted()
+            assert subscriber.events*.hasNext() == [false]
+            assert subscriber.events[0].incremental[0].data == [(field): field == "author" ? [name: null] : [[name: null], [name: null]]]
+        } else {
+            assert initial.data == [slow: null]
+            assert initial.errors*.errorType == [ErrorType.ExecutionAborted]
+            assert !(initial instanceof IncrementalExecutionResult)
+        }
+
+        cleanup:
+        name.complete("late")
+        slow.complete(1)
+
+        where:
+        field     | afterInitial
+        "author"  | false
+        "authors" | false
+        "author"  | true
+        "authors" | true
+    }
+
+    def "an eager list completing during initial result construction does not repeat the cancellation error"() {
+        given:
+        def sdl = "type Query { slow: Int authors: [Author] } type Author { name: String }"
+        DataFetcher fetchName = Mock(DataFetcher)
+        def graphQL = TestUtil.graphQL(sdl, [Author: [name: fetchName]]).build()
+        def slow = new CompletableFuture<Integer>()
+        def name = new CompletableFuture<String>()
+        def input = incrementalInput("{ slow ... @defer { authors { name } } }", [slow: slow, authors: [[:]]], true)
+        ResponseMapFactory maps = { keys, values ->
+            if (keys == ["slow"]) {
+                name.complete("late")
+            }
+            ResponseMapFactory.DEFAULT.createInsertionOrdered(keys, values)
+        }
+        GraphQL.unusualConfiguration(input.getGraphQLContext()).responseMapFactory().setFactory(maps)
+
+        when:
+        def result = graphQL.executeAsync(input)
+
+        then:
+        1 * fetchName.get(_) >> name
+
+        when:
+        input.cancel()
+        def initial = result.get(5, TimeUnit.SECONDS)
+
+        then:
+        name.isDone()
+        initial.data == [slow: null]
+        initial.errors*.errorType == [ErrorType.ExecutionAborted]
+        !(initial instanceof IncrementalExecutionResult)
+
+        cleanup:
+        slow.complete(1)
+    }
+
+    def "cancellation preserves a non-null error that already nullified a deferred list element"() {
+        given:
+        def sdl = '''
+            type Query { slow: Int count: Int posts: [Post] }
+            type Post { id: Int! author: Author }
+            type Author { name: String }
+        '''
+        def slow = new CompletableFuture<Integer>()
+        def posts = new CompletableFuture<List>()
+        def name = new CompletableFuture<String>()
+        def query = '{ slow ... @defer { count feed: posts { id author { name } } } }'
+        def input = incrementalInput(query, [slow: slow, count: 1, posts: posts], true)
+        def result = TestUtil.graphQL(sdl, [:]).build().executeAsync(input)
+
+        when:
+        posts.complete([[id: null, author: [name: name]]])
+        input.cancel()
+        def initial = result.get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        def patches = getIncrementalResults(initial)
+
+        then:
+        initial.errors*.errorType == [ErrorType.ExecutionAborted]
+        patches*.hasNext == [false]
+        patches[0].incremental[0].data == [count: 1, feed: [null]]
+        patches[0].incremental[0].errors*.path == [["feed", 0, "id"]]
+
+        cleanup:
+        name.complete("late")
+        slow.complete(1)
+    }
+
+    def "a cancelled null root has no incremental result when instrumentation replaces the input"() {
+        given:
+        def input = incrementalInput('{ __typename ... @defer { hello } }', null, true)
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            instrumentExecutionInput(_, _, _) >> { original, parameters, state ->
+                incrementalInput(original.query, null, true).transform { it.executionId(original.executionId) }
+            }
+            beginDeferredField(_, _) >> { parameters, state ->
+                input.cancel()
+                def step = parameters.executionStepInfo
+                throw new NonNullableFieldWasNullException(step, step.path)
+            }
+        }
+        def testGraphQL = TestUtil.graphQL("type Query { hello: String! }", [:]).instrumentation(instrumentation).build()
+
+        when:
+        def result = testGraphQL.execute(input)
+
+        then:
+        result.isDataPresent()
+        result.data == null
+        !(result instanceof IncrementalExecutionResult)
+    }
+
+    def "cancellation keeps deferred results only for parents present in the partial response"() {
+        given:
+        def sdl = '''
+            type Query { post: Post feed: Feed }
+            type Feed { posts: [Post] }
+            type Post { id: Int summary: String author: Author }
+            type Author { name: String }
+        '''
+        def query = """
+            {
+                kept: post { id ... @defer(label: "kept") { summary } }
+                feed { posts { id ... @defer { $selection } } }
+            }
+        """
+        def executionInput = incrementalInput(query, [post: post, feed: [posts: [[id: 1], [id: 2]]]], true)
+        DataFetcher summary = { env ->
+            if (env.getSource().id == 1) {
+                executionInput.cancel()
+            }
+            "summary"
+        }
+        DataFetcher author = {
+            executionInput.cancel()
+            [name: "author"]
+        }
+        def graphQL = TestUtil.graphQL(sdl, [Post: [summary: summary, author: author]]).build()
+
+        when:
+        def initialResult = graphQL.execute(executionInput)
+
+        then:
+        initialResult.data == [kept: post, feed: null]
+        initialResult.errors*.message.contains("Execution has been asked to be cancelled")
+        (initialResult instanceof IncrementalExecutionResult) == (post != null)
+        if (post != null) {
+            assert getIncrementalResults(initialResult) == [
+                    [hasNext: false, incremental: [[path: ["kept"], label: "kept", data: [summary: "summary"]]]]
+            ]
+        }
+
+        where:
+        post    | selection
+        null    | "summary"
+        null    | "author { name }"
+        [id: 0] | "summary"
+        [id: 0] | "author { name }"
+    }
+
+    def "partial cancellation preserves the error of a shared field exactly once"() {
+        given:
+        def query = '''
+            {
+                slow
+                ... @defer(label: "first") { name id pending }
+                ... @defer(label: "second") { name }
+                ... @defer(label: "third") { name }
+                ... @defer(label: "other") { id }
+            }
+        '''
+        def slow = new CompletableFuture<String>()
+        def pending = new CompletableFuture<String>()
+        def input = incrementalInput(query, [slow: slow, pending: pending, id: 1], true)
+        def error = GraphqlErrorBuilder.newError().message("missing name").build()
+        DataFetcher name = { DataFetcherResult.newResult().error(error).build() }
+        def sdl = "type Query { slow: String name: String pending: String id: Int }"
+        def graphQL = TestUtil.graphQL(sdl, [Query: [name: name]]).build()
+
+        when:
+        def result = graphQL.executeAsync(input)
+        if (keepFirst) {
+            pending.complete("ready")
+        }
+        input.cancel()
+        def patches = getIncrementalResults(result.get(5, TimeUnit.SECONDS)).collect { it.incremental[0] }
+
+        then:
+        patches.find { it.label == "other" }.data == [id: 1]
+        def names = patches.findAll { it.data.containsKey("name") }
+        names*.label.sort() == (keepFirst ? ["first", "second", "third"] : ["second", "third"])
+        patches.findAll { it.errors }*.label == [keepFirst ? "first" : names.first().label]
+        patches.find { it.errors }.errors == [error.toSpecification()]
+
+        cleanup:
+        pending.complete("late")
+        slow.complete("late")
+
+        where:
+        keepFirst << [true, false]
+    }
+
+    def "cancellation keeps completed nested defers and discards only pending fields"() {
+        given:
+        def sdl = '''
+            type Query { slow: String posts: [Post] }
+            type Post { id: Int author: Author pending: String }
+            type Author { name: String }
+        '''
+        def slow = new CompletableFuture<String>()
+        def pending = new CompletableFuture<String>()
+        def query = '''
+            {
+                slow
+                posts {
+                    id
+                    ... @defer { author { __typename ... @defer { name } } }
+                    ... @defer { pending }
+                }
+            }
+        '''
+        def executionInput = incrementalInput(query, [slow: slow, posts: [[id: 1, author: [name: "Ada"], pending: pending]]], true)
+        def graphQL = TestUtil.graphQL(sdl, [:]).build()
+
+        when:
+        def result = graphQL.executeAsync(executionInput)
+        if (cancel) {
+            executionInput.cancel()
+        } else {
+            slow.complete("slow")
+        }
+        def initialResult = result.get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        if (!cancel) {
+            pending.complete("pending")
+        }
+        def patches = getIncrementalResults(initialResult)
+
+        then:
+        initialResult.data == [slow: cancel ? null : "slow", posts: [[id: 1]]]
+        patches*.hasNext == (cancel ? [true, false] : [true, true, false])
+        patches[0].incremental == [[path: ["posts", 0], data: [author: [__typename: "Author"]]]]
+        patches[1].incremental == [[path: ["posts", 0, "author"], data: [name: "Ada"]]]
+        if (!cancel) {
+            assert patches[2].incremental == [[path: ["posts", 0], data: [pending: "pending"]]]
+        }
+
+        cleanup:
+        slow.complete("slow")
+        pending.complete("pending")
+
+        where:
+        cancel << [true, false]
+    }
+
     def "two fragments one with defer and one without"() {
         given:
         def query = '''
@@ -1727,6 +2135,60 @@ class DeferExecutionSupportIntegrationTest extends Specification {
                                   hasNext    : false
         ]
 
+    }
+
+    def "a shared field does not prevent DataLoader dispatch in a deferred fragment"() {
+        given:
+        def query = '''
+            {
+                post {
+                    __typename
+                    ... @defer { id }
+                    ... @defer { id fieldWithDataLoader1 }
+                }
+            }
+        '''
+
+        when:
+        def initialResult = executeQuery(query)
+        def results = getIncrementalResults(initialResult)
+
+        then:
+        results*.hasNext == [true, false]
+        results.any { it.incremental[0].data == [id: "1001"] }
+        results.any { it.incremental[0].data == [id: "1001", fieldWithDataLoader1: "1001-fieldWithDataLoader1"] }
+    }
+
+    def "eager defers start their nested calls before the next sibling"() {
+        given:
+        def events = []
+        def sdl = '''
+            type Query { postById(id: ID!): Post }
+            type Post { id: ID! }
+        '''
+        DataFetcher post = { env ->
+            events << "parent"
+            [id: env.getArgument("id")]
+        }
+        DataFetcher id = { env ->
+            events << "child"
+            env.source.id
+        }
+        def testGraphQL = TestUtil.graphQL(sdl, [Query: [postById: post], Post: [id: id]]).build()
+        def query = '''
+            {
+                __typename
+                ... @defer { first: postById(id: 1) { ... @defer { id } } }
+                ... @defer { second: postById(id: 2) { ... @defer { id } } }
+            }
+        '''
+
+        when:
+        def initialResult = testGraphQL.execute(incrementalInput(query)) as IncrementalExecutionResult
+
+        then:
+        events == ["parent", "child", "parent", "child"]
+        getIncrementalResults(initialResult)*.hasNext == [true, true, true, false]
     }
 
     def "eager defer starts before initial result completes when ENABLE_EAGER_DEFER_START"() {
@@ -1956,6 +2418,102 @@ class DeferExecutionSupportIntegrationTest extends Specification {
 
         where:
         eagerStart << [false, true]
+    }
+
+    def "a null deferred parent discards its children without waiting for them"() {
+        given:
+        def required = new CompletableFuture<String>()
+        def content = new CompletableFuture<String>()
+        def sdl = "type Query { comment: Comment required: String! } type Comment { content: String }"
+        def query = '''
+            {
+                __typename
+                ... @defer(label: "parent") {
+                    comment { ... @defer(label: "child") { content } }
+                    required
+                }
+            }
+        '''
+        def input = incrementalInput(query, [required: required, comment: [content: content]], false, eagerStart)
+        def result = TestUtil.graphQL(sdl, [:]).build().executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        when:
+        if (childFirst) {
+            content.complete("discarded")
+        }
+        required.complete(null)
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [false]
+        def payload = subscriber.events[0].incremental[0]
+        payload.label == "parent"
+        payload.data == null
+        payload.errors*.path == [["required"]]
+
+        cleanup:
+        content.complete("discarded")
+
+        where:
+        eagerStart | childFirst
+        false      | true
+        false      | false
+        true       | true
+        true       | false
+    }
+
+    def "a shared field releases its nested defer when any parent delivers it"() {
+        given:
+        def sdl = '''
+            type Query { posts: [Post] first: String! second: String! }
+            type Post { id: Int text: String }
+        '''
+        def query = '''
+            {
+                __typename
+                ... @defer(label: "first") {
+                    shared: posts { id }
+                    shared: posts { __typename }
+                    first
+                }
+                ... @defer(label: "second") {
+                    shared: posts { ... @defer(label: "child") { text } }
+                    second
+                }
+            }
+        '''
+        def first = new CompletableFuture<String>()
+        def graphQL = TestUtil.graphQL(sdl, [:]).build()
+        def root = [posts: [[id: 1, text: "hello"]], first: first, second: second]
+        def input = incrementalInput(query, root, false, eagerStart)
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = graphQL.execute(input) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        subscriber.events.collect { it.incremental[0].label } == (second ? ["second", "child"] : ["second"])
+        if (second) {
+            assert subscriber.events[1].incremental[0].toSpecification() == [path: ["shared", 0], label: "child", data: [text: "hello"]]
+        }
+
+        when:
+        first.complete(null)
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == (second ? [true, true, false] : [true, false])
+        subscriber.events.last().incremental[0].label == "first"
+
+        where:
+        eagerStart | second
+        false      | "ok"
+        true       | "ok"
+        false      | null
+        true       | null
     }
 
     def "deeply nested defers are delivered in parent-before-child order when inner resolves faster"() {

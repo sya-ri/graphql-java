@@ -27,7 +27,10 @@ public abstract class AbstractAsyncExecutionStrategy extends ExecutionStrategy {
 
     protected BiConsumer<@Nullable List<@Nullable Object>, @Nullable Throwable> handleResults(ExecutionContext executionContext, List<String> fieldNames, CompletableFuture<ExecutionResult> overallResult) {
         return (@Nullable List<@Nullable Object> results, @Nullable Throwable exception) -> {
-            exception = executionContext.possibleCancellation(exception);
+            boolean checkCancellation = executionContext.getIncrementalCallState().onInitialResult();
+            if (checkCancellation) {
+                exception = executionContext.possibleCancellation(exception);
+            }
 
             if (exception != null) {
                 // A cancellation that fired after some fields already completed arrives here as a

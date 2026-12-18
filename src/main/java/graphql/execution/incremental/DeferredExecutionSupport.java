@@ -118,21 +118,36 @@ public interface DeferredExecutionSupport {
         @Override
         public Set<IncrementalCall<? extends IncrementalPayload>> createCalls() {
             ImmutableSet<DeferredExecution> deferredExecutions = deferredExecutionToFields.keySet();
+            if (deferredExecutions.isEmpty()) {
+                return Collections.emptySet();
+            }
             Set<IncrementalCall<? extends IncrementalPayload>> set = Sets.newHashSetWithExpectedSize(deferredExecutions.size());
 
+            Map<String, AlternativeCallContext> sharedFields = new HashMap<>();
             for (DeferredExecution deferredExecution : deferredExecutions) {
-                set.add(this.createDeferredFragmentCall(deferredExecution));
+                set.add(this.createDeferredFragmentCall(deferredExecution, sharedFields));
             }
             return set;
         }
 
-        private DeferredFragmentCall createDeferredFragmentCall(DeferredExecution deferredExecution) {
+        private DeferredFragmentCall createDeferredFragmentCall(DeferredExecution deferredExecution, Map<String, AlternativeCallContext> sharedFields) {
             int level = parameters.getPath().getLevel() + 1;
             List<MergedField> mergedFields = deferredExecutionToFields.get(deferredExecution);
-            AlternativeCallContext alternativeCallContext = new AlternativeCallContext(level, mergedFields.size());
+            // A memoized supplier only reports its fetch to the fragment that created it.
+            int fieldsToFetch = mergedFields.size();
+            for (MergedField field : mergedFields) {
+                if (dfCache.containsKey(field.getResultKey())) {
+                    fieldsToFetch--;
+                }
+            }
+            AlternativeCallContext alternativeCallContext = new AlternativeCallContext(level, fieldsToFetch);
 
             List<Supplier<CompletableFuture<DeferredFragmentCall.FieldWithExecutionResult>>> calls = FpKit.arrayListSizedTo(mergedFields);
             for (MergedField currentField : mergedFields) {
+                if (currentField.getDeferredExecutions().size() > 1) {
+                    String key = currentField.getResultKey();
+                    alternativeCallContext.addSharedField(key, sharedFields.computeIfAbsent(key, ignored -> new AlternativeCallContext(level, 1)));
+                }
                 calls.add(this.createResultSupplier(currentField, alternativeCallContext));
             }
 
@@ -163,7 +178,6 @@ public interface DeferredExecutionSupport {
                     }
             );
 
-            // todo: handle cached computations
             return dfCache.computeIfAbsent(
                     currentField.getResultKey(),
                     // The same field can be associated with multiple defer executions, so

@@ -16,6 +16,7 @@ import graphql.execution.directives.QueryDirectives;
 import graphql.execution.directives.QueryDirectivesImpl;
 import graphql.execution.incremental.AlternativeCallContext;
 import graphql.execution.incremental.DeferredExecutionSupport;
+import graphql.execution.incremental.IncrementalCall;
 import graphql.execution.incremental.IncrementalExecutionContextKeys;
 import graphql.execution.instrumentation.ExecuteObjectInstrumentationContext;
 import graphql.execution.instrumentation.FieldFetchingInstrumentationContext;
@@ -27,6 +28,7 @@ import graphql.execution.instrumentation.parameters.InstrumentationFieldFetchPar
 import graphql.execution.instrumentation.parameters.InstrumentationFieldParameters;
 import graphql.execution.reactive.ReactiveSupport;
 import graphql.extensions.ExtensionsBuilder;
+import graphql.incremental.IncrementalPayload;
 import graphql.introspection.Introspection;
 import graphql.language.Field;
 import graphql.normalized.ExecutableNormalizedField;
@@ -54,6 +56,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.BiConsumer;
@@ -222,7 +225,7 @@ public abstract class ExecutionStrategy {
         Async.CombinedBuilder<FieldValueInfo> resolvedFieldFutures = getAsyncFieldValueInfo(executionContext, parameters, deferredExecutionSupport);
 
         CompletableFuture<@Nullable Map<String, @Nullable Object>> overallResult = new CompletableFuture<>();
-        BiConsumer<@Nullable List<@Nullable Object>, @Nullable Throwable> handleResultsConsumer = buildFieldValueMap(fieldsExecutedOnInitialResult, overallResult, executionContext);
+        BiConsumer<@Nullable List<@Nullable Object>, @Nullable Throwable> handleResultsConsumer = buildFieldValueMap(fieldsExecutedOnInitialResult, overallResult, executionContext, parameters.getAlternativeCallContext());
 
         resolveObjectCtx.onDispatched();
 
@@ -254,6 +257,11 @@ public abstract class ExecutionStrategy {
                 // before completing; the builder tolerates those and turns them into null values
                 Async.CombinedBuilder<@Nullable Object> resultFutures = fieldValuesCombinedBuilder(completeValueInfos);
                 List<FieldValueInfo> valueInfosForInstrumentation = nonNullFieldValueInfos(completeValueInfos);
+                // A missing FieldValueInfo denotes a dropped fetch, unlike a field resolved to null.
+                AlternativeCallContext call = parameters.getAlternativeCallContext();
+                if (call != null && valueInfosForInstrumentation.size() < completeValueInfos.size()) {
+                    executionContext.getIncrementalCallState().markIncomplete(call, parameters.getPath());
+                }
                 dataLoaderDispatcherStrategy.executeObjectOnFieldValuesInfo(valueInfosForInstrumentation, parameters);
                 resolveObjectCtx.onFieldValuesInfo(valueInfosForInstrumentation);
                 // value-phase futures are cancellation-aware (nested object/list results self-complete
@@ -351,7 +359,19 @@ public abstract class ExecutionStrategy {
         return executionContext.getGraphQLContext().get(CANCELLATION_FUTURE_KEY);
     }
 
-    private BiConsumer<@Nullable List<@Nullable Object>, @Nullable Throwable> buildFieldValueMap(List<String> fieldNames, CompletableFuture<@Nullable Map<String, @Nullable Object>> overallResult, ExecutionContext executionContext) {
+    private void addCancellationError(ExecutionContext context, @Nullable AlternativeCallContext call, AbortExecutionException error) {
+        // The initial response already carries the cancellation error for all eager calls.
+        if (call == null || !context.getIncrementalCallState().isCancellingInitialResult()) {
+            context.addError(error);
+        }
+    }
+
+    private BiConsumer<@Nullable List<@Nullable Object>, @Nullable Throwable> buildFieldValueMap(
+            List<String> fieldNames,
+            CompletableFuture<@Nullable Map<String, @Nullable Object>> overallResult,
+            ExecutionContext executionContext,
+            @Nullable AlternativeCallContext call
+    ) {
         return (@Nullable List<@Nullable Object> results, @Nullable Throwable exception) -> {
             exception = executionContext.possibleCancellation(exception);
 
@@ -360,7 +380,7 @@ public abstract class ExecutionStrategy {
                 if (cause instanceof AbortExecutionException && results != null
                         && capturePartialResults(executionContext)) {
                     // partial results mode: results already has harvested values from completed CFs
-                    executionContext.addError((AbortExecutionException) cause);
+                    addCancellationError(executionContext, call, (AbortExecutionException) cause);
                     completeFieldValueMap(overallResult, executionContext, fieldNames, results);
                     return;
                 }
@@ -399,11 +419,6 @@ public abstract class ExecutionStrategy {
 
         MergedSelectionSet fields = parameters.getFields();
 
-        executionContext.getIncrementalCallState().enqueue(
-                deferredExecutionSupport.createCalls(),
-                parameters.getAlternativeCallContext()
-        );
-
         // Only non-deferred fields should be considered for calculating the expected size of futures.
         Async.CombinedBuilder<FieldValueInfo> futures = Async
                 .ofExpectedSize(fields.size() - deferredExecutionSupport.deferredFieldsCount());
@@ -423,11 +438,11 @@ public abstract class ExecutionStrategy {
 
         }
 
-        if (executionContext.hasIncrementalSupport()
-                && deferredExecutionSupport.deferredFieldsCount() > 0
-                && executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false)) {
-
-            executionContext.getIncrementalCallState().startDrainingNow();
+        // Register these calls after resolving the immediate fields so nested drains cannot start them early.
+        Set<IncrementalCall<? extends IncrementalPayload>> deferredCalls = deferredExecutionSupport.createCalls();
+        if (!deferredCalls.isEmpty()) {
+            boolean eager = executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false);
+            executionContext.getIncrementalCallState().schedule(deferredCalls, parameters.getAlternativeCallContext(), eager);
         }
 
         return futures;
@@ -943,7 +958,7 @@ public abstract class ExecutionStrategy {
                     if (exception instanceof AbortExecutionException && capturePartialResults(executionContext)) {
                         // capturePartialResults(..) is enabled: results already holds the harvested
                         // element values (with nulls for elements whose sub-fields were still pending on cancel)
-                        executionContext.addError((AbortExecutionException) exception);
+                        addCancellationError(executionContext, parameters.getAlternativeCallContext(), (AbortExecutionException) exception);
                         List<@Nullable Object> partialResults = new ArrayList<>(results.size());
                         partialResults.addAll(results);
                         overallResult.complete(partialResults);
@@ -1237,7 +1252,7 @@ public abstract class ExecutionStrategy {
     private static void addErrorToRightContext(GraphQLError error, ExecutionStrategyParameters parameters, ExecutionContext executionContext) {
         AlternativeCallContext alternativeCallContext = parameters.getAlternativeCallContext();
         if (alternativeCallContext != null) {
-            alternativeCallContext.addError(error);
+            alternativeCallContext.addError(parameters.getPath(), error);
         } else {
             executionContext.addError(error);
         }
@@ -1246,7 +1261,7 @@ public abstract class ExecutionStrategy {
     private static void addErrorsToRightContext(List<GraphQLError> errors, ExecutionStrategyParameters parameters, ExecutionContext executionContext) {
         AlternativeCallContext alternativeCallContext = parameters.getAlternativeCallContext();
         if (alternativeCallContext != null) {
-            alternativeCallContext.addErrors(errors);
+            alternativeCallContext.addErrors(parameters.getPath(), errors);
         } else {
             executionContext.addErrors(errors);
         }
