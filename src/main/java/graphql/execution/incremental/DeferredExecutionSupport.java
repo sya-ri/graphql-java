@@ -133,7 +133,14 @@ public interface DeferredExecutionSupport {
         private DeferredFragmentCall createDeferredFragmentCall(DeferredExecution deferredExecution, Map<String, AlternativeCallContext> sharedFields) {
             int level = parameters.getPath().getLevel() + 1;
             List<MergedField> mergedFields = deferredExecutionToFields.get(deferredExecution);
-            AlternativeCallContext alternativeCallContext = new AlternativeCallContext(level, mergedFields.size());
+            // A memoized supplier only reports its fetch to the fragment that created it.
+            int fieldsToFetch = mergedFields.size();
+            for (MergedField field : mergedFields) {
+                if (dfCache.containsKey(field.getResultKey())) {
+                    fieldsToFetch--;
+                }
+            }
+            AlternativeCallContext alternativeCallContext = new AlternativeCallContext(level, fieldsToFetch);
 
             List<Supplier<CompletableFuture<DeferredFragmentCall.FieldWithExecutionResult>>> calls = FpKit.arrayListSizedTo(mergedFields);
             for (MergedField currentField : mergedFields) {

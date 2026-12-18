@@ -2137,6 +2137,28 @@ class DeferExecutionSupportIntegrationTest extends Specification {
 
     }
 
+    def "a shared field does not prevent DataLoader dispatch in a deferred fragment"() {
+        given:
+        def query = '''
+            {
+                post {
+                    __typename
+                    ... @defer { id }
+                    ... @defer { id fieldWithDataLoader1 }
+                }
+            }
+        '''
+
+        when:
+        def initialResult = executeQuery(query)
+        def results = getIncrementalResults(initialResult)
+
+        then:
+        results*.hasNext == [true, false]
+        results.any { it.incremental[0].data == [id: "1001"] }
+        results.any { it.incremental[0].data == [id: "1001", fieldWithDataLoader1: "1001-fieldWithDataLoader1"] }
+    }
+
     def "eager defers start their nested calls before the next sibling"() {
         given:
         def events = []
