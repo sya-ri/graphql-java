@@ -16,6 +16,7 @@ import graphql.execution.directives.QueryDirectives;
 import graphql.execution.directives.QueryDirectivesImpl;
 import graphql.execution.incremental.AlternativeCallContext;
 import graphql.execution.incremental.DeferredExecutionSupport;
+import graphql.execution.incremental.IncrementalCall;
 import graphql.execution.incremental.IncrementalExecutionContextKeys;
 import graphql.execution.instrumentation.ExecuteObjectInstrumentationContext;
 import graphql.execution.instrumentation.FieldFetchingInstrumentationContext;
@@ -27,6 +28,7 @@ import graphql.execution.instrumentation.parameters.InstrumentationFieldFetchPar
 import graphql.execution.instrumentation.parameters.InstrumentationFieldParameters;
 import graphql.execution.reactive.ReactiveSupport;
 import graphql.extensions.ExtensionsBuilder;
+import graphql.incremental.IncrementalPayload;
 import graphql.introspection.Introspection;
 import graphql.language.Field;
 import graphql.normalized.ExecutableNormalizedField;
@@ -54,6 +56,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.BiConsumer;
@@ -399,11 +402,6 @@ public abstract class ExecutionStrategy {
 
         MergedSelectionSet fields = parameters.getFields();
 
-        executionContext.getIncrementalCallState().enqueue(
-                deferredExecutionSupport.createCalls(),
-                parameters.getAlternativeCallContext()
-        );
-
         // Only non-deferred fields should be considered for calculating the expected size of futures.
         Async.CombinedBuilder<FieldValueInfo> futures = Async
                 .ofExpectedSize(fields.size() - deferredExecutionSupport.deferredFieldsCount());
@@ -423,11 +421,11 @@ public abstract class ExecutionStrategy {
 
         }
 
-        if (executionContext.hasIncrementalSupport()
-                && deferredExecutionSupport.deferredFieldsCount() > 0
-                && executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false)) {
-
-            executionContext.getIncrementalCallState().startDrainingNow();
+        // Register these calls after resolving the immediate fields so nested drains cannot start them early.
+        Set<IncrementalCall<? extends IncrementalPayload>> deferredCalls = deferredExecutionSupport.createCalls();
+        if (!deferredCalls.isEmpty()) {
+            boolean eager = executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false);
+            executionContext.getIncrementalCallState().schedule(deferredCalls, parameters.getAlternativeCallContext(), eager);
         }
 
         return futures;

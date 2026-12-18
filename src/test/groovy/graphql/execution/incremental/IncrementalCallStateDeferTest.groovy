@@ -2,9 +2,12 @@ package graphql.execution.incremental
 
 
 import graphql.ExecutionResultImpl
+import graphql.execution.AbortExecutionException
 import graphql.execution.ResultPath
 import graphql.execution.pubsub.CapturingSubscriber
+import graphql.incremental.DeferPayload
 import graphql.incremental.DelayedIncrementalPartialResult
+import io.reactivex.subscribers.TestSubscriber
 import org.awaitility.Awaitility
 import org.reactivestreams.Publisher
 import spock.lang.Specification
@@ -32,6 +35,152 @@ class IncrementalCallStateDeferTest extends Specification {
         results[0].incremental[0].data["c"] == "C"
         results[1].incremental[0].data["b"] == "B"
         results[2].incremental[0].data["a"] == "A"
+    }
+
+    def "synchronous completions do not reenter a drain through another execution"() {
+        given:
+        def outer = new IncrementalCallState()
+        def inner = new IncrementalCallState()
+        def pending = new CompletableFuture<DeferPayload>()
+        def payload = DeferPayload.newDeferredItem().build()
+        def done = CompletableFuture.completedFuture(payload)
+        def events = []
+        inner.enqueue({
+            pending.complete(payload)
+            events << "inner"
+            done
+        } as IncrementalCall)
+        outer.enqueue({ pending } as IncrementalCall)
+        outer.enqueue({
+            inner.startDrainingNow()
+            events << "outer"
+            done
+        } as IncrementalCall)
+        outer.enqueue({
+            events << "sibling"
+            done
+        } as IncrementalCall)
+
+        when:
+        def results = startAndWaitCalls(outer)
+
+        then:
+        events == ["inner", "outer", "sibling"]
+        assertResultsSizeAndHasNextRule(3, results)
+    }
+
+    def "scheduling more calls after subscription resumes the queue"() {
+        given:
+        def state = new IncrementalCallState()
+        def parent = new CompletableFuture<DeferPayload>()
+        def payload = DeferPayload.newDeferredItem().build()
+        def done = CompletableFuture.completedFuture(payload)
+        state.enqueue({ parent } as IncrementalCall)
+        def subscriber = new TestSubscriber<DelayedIncrementalPartialResult>()
+        state.startDeferredCalls().subscribe(subscriber)
+        state.enqueue({ done } as IncrementalCall)
+        def completesParent = {
+            parent.complete(payload)
+            done
+        } as IncrementalCall
+
+        when:
+        state.schedule([completesParent], null, eager)
+
+        then:
+        subscriber.assertComplete().assertNoErrors()
+        assertResultsSizeAndHasNextRule(3, subscriber.values())
+
+        where:
+        eager << [true, false]
+    }
+
+    def "a synchronous failure after a completed call is reported to the subscriber"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def payload = DeferPayload.newDeferredItem().build()
+        incrementalCallState.enqueue({ CompletableFuture.completedFuture(payload) } as IncrementalCall)
+        incrementalCallState.enqueue({ throw failure } as IncrementalCall)
+        def subscriber = new TestSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        incrementalCallState.startDeferredCalls().subscribe(subscriber)
+
+        then:
+        subscriber.assertSubscribed().assertError(failure).assertNotComplete()
+
+        where:
+        failure << [new IllegalStateException("Failed to start a deferred call"), new AssertionError("Unexpected result"), new AbortExecutionException("stop")]
+    }
+
+    def "a failure during onNext follows the results already waiting for delivery"() {
+        given:
+        def state = new IncrementalCallState()
+        def first = new CompletableFuture<DeferPayload>()
+        def second = new CompletableFuture<DeferPayload>()
+        def third = new CompletableFuture<DeferPayload>()
+        def failure = new IllegalStateException("failed")
+        state.enqueue({ first } as IncrementalCall)
+        state.enqueue({ second } as IncrementalCall)
+        state.enqueue({ third } as IncrementalCall)
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>(3) {
+            @Override
+            void onNext(DelayedIncrementalPartialResult result) {
+                super.onNext(result)
+                if (result.incremental[0].label == "first") {
+                    second.complete(DeferPayload.newDeferredItem().label("second").build())
+                    third.completeExceptionally(failure)
+                }
+            }
+        }
+        def publisher = state.startDeferredCalls()
+        publisher.subscribe(subscriber)
+
+        when:
+        first.complete(DeferPayload.newDeferredItem().label("first").build())
+
+        then:
+        subscriber.events.collect { it.incremental[0].label } == ["first", "second"]
+        subscriber.throwable == failure
+        state.startDeferredCalls().is(publisher)
+    }
+
+    def "a synchronous failure during eager execution leaves the next call in the queue"() {
+        given:
+        def incrementalCallState = new IncrementalCallState()
+        def failure = startAll ? new AbortExecutionException("stop") : new IllegalStateException("Failed to start a deferred call")
+        def done = { CompletableFuture.completedFuture(DeferPayload.newDeferredItem().build()) } as IncrementalCall
+        def failing = { throw failure } as IncrementalCall
+        def sibling = Mock(IncrementalCall)
+        def calls = [done, failing, sibling]
+        if (subscribed) {
+            incrementalCallState.startDeferredCalls().subscribe(new TestSubscriber())
+        }
+
+        when:
+        if (startAll) {
+            incrementalCallState.enqueue(calls)
+            incrementalCallState.startDrainingNow()
+        } else {
+            incrementalCallState.schedule(calls, null, true)
+        }
+
+        then:
+        def error = thrown(RuntimeException)
+        error == failure
+        0 * sibling.invoke()
+
+        when:
+        incrementalCallState.startDrainingNow()
+
+        then:
+        1 * sibling.invoke() >> new CompletableFuture()
+
+        where:
+        startAll | subscribed
+        true     | false
+        false    | false
+        false    | true
     }
 
     def "calls within calls are enqueued correctly"() {

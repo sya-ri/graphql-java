@@ -273,28 +273,25 @@ public class Execution {
     private CompletableFuture<ExecutionResult> incrementalSupport(ExecutionContext executionContext, CompletableFuture<ExecutionResult> result) {
         return result.thenApply(er -> {
             IncrementalCallState incrementalCallState = executionContext.getIncrementalCallState();
-            if (incrementalCallState.getIncrementalCallsDetected()) {
-                InstrumentationReactiveResultsParameters parameters = new InstrumentationReactiveResultsParameters(executionContext, InstrumentationReactiveResultsParameters.ResultType.DEFER);
-                InstrumentationContext<Void> ctx = nonNullCtx(executionContext.getInstrumentation().beginReactiveResults(parameters, executionContext.getInstrumentationState()));
-
-                // we start the rest of the query now to maximize throughput.  We have the initial important results,
-                // and now we can start the rest of the calls as early as possible (even before someone subscribes)
-                Publisher<DelayedIncrementalPartialResult> publisher = incrementalCallState.startDeferredCalls();
-                ctx.onDispatched();
-
-                //
-                // wrap this Publisher into one that can call us back when the publishing is done either in error or successful
-                publisher = ReactiveSupport.whenPublisherFinishes(publisher, throwable -> ctx.onCompleted(null, throwable));
-
-                return IncrementalExecutionResultImpl.fromExecutionResult(er)
-                        // "hasNext" can, in theory, be "false" when all the incremental items are delivered in the
-                        // first response payload. However, the current implementation will never result in this.
-                        // The behaviour might change if we decide to make optimizations in the future.
-                        .hasNext(true)
-                        .incrementalItemPublisher(publisher)
-                        .build();
+            if (!incrementalCallState.getIncrementalCallsDetected() || !er.isDataPresent()) {
+                return er;
             }
-            return er;
+            Publisher<DelayedIncrementalPartialResult> publisher = incrementalCallState.startDeferredCalls();
+            InstrumentationReactiveResultsParameters parameters = new InstrumentationReactiveResultsParameters(executionContext, InstrumentationReactiveResultsParameters.ResultType.DEFER);
+            InstrumentationContext<Void> ctx = nonNullCtx(executionContext.getInstrumentation().beginReactiveResults(parameters, executionContext.getInstrumentationState()));
+            ctx.onDispatched();
+
+            //
+            // wrap this Publisher into one that can call us back when the publishing is done either in error or successful
+            publisher = ReactiveSupport.whenPublisherFinishes(publisher, throwable -> ctx.onCompleted(null, throwable));
+
+            return IncrementalExecutionResultImpl.fromExecutionResult(er)
+                    // "hasNext" can, in theory, be "false" when all the incremental items are delivered in the
+                    // first response payload. However, the current implementation will never result in this.
+                    // The behaviour might change if we decide to make optimizations in the future.
+                    .hasNext(true)
+                    .incrementalItemPublisher(publisher)
+                    .build();
         });
     }
 

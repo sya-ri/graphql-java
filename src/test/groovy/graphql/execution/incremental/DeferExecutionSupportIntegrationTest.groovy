@@ -2,6 +2,7 @@ package graphql.execution.incremental
 
 import com.google.common.collect.Iterables
 import graphql.Directives
+import graphql.ErrorType
 import graphql.ExecutionInput
 import graphql.ExecutionResult
 import graphql.ExperimentalApi
@@ -9,7 +10,9 @@ import graphql.GraphQL
 import graphql.GraphqlErrorBuilder
 import graphql.GraphQLContext
 import graphql.TestUtil
+import graphql.execution.AbortExecutionException
 import graphql.execution.DataFetcherResult
+import graphql.execution.instrumentation.SimplePerformantInstrumentation
 import graphql.execution.pubsub.CapturingSubscriber
 import graphql.incremental.DelayedIncrementalPartialResult
 import graphql.incremental.IncrementalExecutionResult
@@ -1624,6 +1627,104 @@ class DeferExecutionSupportIntegrationTest extends Specification {
     }
 
 
+    private static ExecutionInput incrementalInput(String query = '{ posts { __typename ... @defer { id } } }', Map root = null) {
+        return ExecutionInput.newExecutionInput()
+                .query(query)
+                .root(root)
+                .graphQLContext([
+                        (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): true
+                ])
+                .build()
+    }
+
+    def "only the last list item ends an eagerly started defer"() {
+        when:
+        def results = getIncrementalResults(graphQL.execute(incrementalInput()))
+
+        then:
+        results*.hasNext == [true, true, false]
+        results.collect { it.incremental[0].data.id }.sort() == ["1001", "1002", "1003"]
+    }
+
+    def "an eager result stays open while a later list item is pending"() {
+        given:
+        def secondId = new CompletableFuture<String>()
+        def testGraphQL = TestUtil.graphQL("type Query { posts: [Post] } type Post { id: ID! }", [:]).build()
+        def input = incrementalInput('{ posts { __typename ... @defer { id } } }', [posts: [[id: "1001"], [id: secondId]]])
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(input).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        subscriber.events*.hasNext() == [true]
+        !subscriber.isDone().get()
+
+        when:
+        secondId.complete("1002")
+
+        then:
+        subscriber.isCompleted()
+        subscriber.events*.hasNext() == [true, false]
+        subscriber.events.collect { it.incremental[0].data.id } == ["1001", "1002"]
+    }
+
+    def "aborting a later eager call does not leave an open incremental result"() {
+        given:
+        int started = 0
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> { parameters, state ->
+                if (++started == 2) {
+                    parameters.executionContext.executionInput.cancel()
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+
+        when:
+        def result = testGraphQL.executeAsync(incrementalInput()).get(5, TimeUnit.SECONDS)
+
+        then:
+        started == 2
+        result.errors*.errorType == [ErrorType.ExecutionAborted]
+        !(result instanceof IncrementalExecutionResult)
+    }
+
+    def "an abort in a nested eager call reaches the subscriber when initial data is present"() {
+        given:
+        int started = 0
+        def abort = new AbortExecutionException("stop")
+        def instrumentation = Spy(SimplePerformantInstrumentation) {
+            beginDeferredField(_, _) >> {
+                if (++started == failAt) {
+                    throw abort
+                }
+                null
+            }
+        }
+        def testGraphQL = graphQL.transform { it.instrumentation(instrumentation) }
+        def subscriber = new CapturingSubscriber<DelayedIncrementalPartialResult>()
+
+        when:
+        def result = testGraphQL.executeAsync(incrementalInput(query)).get(5, TimeUnit.SECONDS) as IncrementalExecutionResult
+        result.incrementalItemPublisher.subscribe(subscriber)
+
+        then:
+        result.data.__typename == "Query"
+        subscriber.subscription != null
+        subscriber.isCompletedExceptionally()
+        (subscriber.throwable.cause ?: subscriber.throwable) == abort
+
+        where:
+        failAt | query
+        1      | '{ __typename postById(id: "1001") { latestComment { __typename ... @defer { title } } } }'
+        2      | '{ __typename ... @defer { postById(id: "1001") { __typename ... @defer { id } } } }'
+        3      | '{ __typename ... @defer { postById(id: "1001") { ... @defer(label: "a") { id } ... @defer(label: "b") { other: id } } } }'
+    }
+
     def "two fragments one with defer and one without"() {
         given:
         def query = '''
@@ -1727,6 +1828,38 @@ class DeferExecutionSupportIntegrationTest extends Specification {
                                   hasNext    : false
         ]
 
+    }
+
+    def "eager defers start their nested calls before the next sibling"() {
+        given:
+        def events = []
+        def sdl = '''
+            type Query { postById(id: ID!): Post }
+            type Post { id: ID! }
+        '''
+        DataFetcher post = { env ->
+            events << "parent"
+            [id: env.getArgument("id")]
+        }
+        DataFetcher id = { env ->
+            events << "child"
+            env.source.id
+        }
+        def testGraphQL = TestUtil.graphQL(sdl, [Query: [postById: post], Post: [id: id]]).build()
+        def query = '''
+            {
+                __typename
+                ... @defer { first: postById(id: 1) { ... @defer { id } } }
+                ... @defer { second: postById(id: 2) { ... @defer { id } } }
+            }
+        '''
+
+        when:
+        def initialResult = testGraphQL.execute(incrementalInput(query)) as IncrementalExecutionResult
+
+        then:
+        events == ["parent", "child", "parent", "child"]
+        getIncrementalResults(initialResult)*.hasNext == [true, true, true, false]
     }
 
     def "eager defer starts before initial result completes when ENABLE_EAGER_DEFER_START"() {
