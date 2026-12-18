@@ -34,9 +34,10 @@ import static graphql.incremental.DelayedIncrementalPartialResultImpl.newIncreme
 @Internal
 public class IncrementalCallState {
     // A future registered by an earlier drain can complete inline during a later one.
-    // The active loop on this thread will pick up nested calls on its next poll.
-    private static final ThreadLocal<IncrementalCallState> CURRENT_DRAIN = new ThreadLocal<>();
+    // Keep outer drains visible when one execution resumes another on the same thread.
+    private static final ThreadLocal<Deque<IncrementalCallState>> ACTIVE_DRAINS = ThreadLocal.withInitial(ArrayDeque::new);
 
+    private volatile boolean subscribed;
     private final AtomicBoolean incrementalCallsDetected = new AtomicBoolean(false);
     private final Deque<IncrementalCall<? extends IncrementalPayload>> incrementalCalls = new ConcurrentLinkedDeque<>();
     private final Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> publisher = createPublisher();
@@ -47,30 +48,10 @@ public class IncrementalCallState {
     private final Map<AlternativeCallContext, List<IncrementalCall<? extends IncrementalPayload>>> readyChildrenByParent = new LinkedHashMap<>();
     private final Map<IncrementalCall<? extends IncrementalPayload>, IncrementalPayload> readyPayloads = new LinkedHashMap<>();
 
-    private void drainIncrementalCalls(boolean eager) {
-        @Nullable Throwable failure = null;
-        IncrementalCallState previous = CURRENT_DRAIN.get();
-        CURRENT_DRAIN.set(this);
+    private void drainIncrementalCalls() {
         try {
-            IncrementalCall<? extends IncrementalPayload> call;
-            while ((call = incrementalCalls.poll()) != null) {
-                invoke(call);
-            }
-        } catch (Throwable e) {
-            if (eager) {
-                throw e;
-            }
-            failure = e;
-        } finally {
-            if (previous == null) {
-                CURRENT_DRAIN.remove();
-            } else {
-                CURRENT_DRAIN.set(previous);
-            }
-        }
-
-        // Restore the outer drain first because onError can complete one of its futures.
-        if (failure != null) {
+            startDrainingNow();
+        } catch (Throwable failure) {
             publisher.get().offerError(failure);
         }
     }
@@ -91,8 +72,8 @@ public class IncrementalCallState {
 
                     if (remainingCalls == 0) {
                         publisher.get().noMoreData();
-                    } else if (!incrementalCalls.isEmpty() && CURRENT_DRAIN.get() != this) {
-                        drainIncrementalCalls(false);
+                    } else if (subscribed && !incrementalCalls.isEmpty() && !ACTIVE_DRAINS.get().contains(this)) {
+                        drainIncrementalCalls();
                     }
                 });
     }
@@ -183,7 +164,10 @@ public class IncrementalCallState {
     private Supplier<SingleSubscriberPublisher<DelayedIncrementalPartialResult>> createPublisher() {
         // this will be created once and once only - any extra calls to .get() will return the previously created
         // singleton object
-        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(() -> drainIncrementalCalls(false)));
+        return new InterThreadMemoizedSupplier<>(() -> new SingleSubscriberPublisher<>(() -> {
+            subscribed = true;
+            drainIncrementalCalls();
+        }));
     }
 
     /**
@@ -198,7 +182,37 @@ public class IncrementalCallState {
     }
 
     public void startDrainingNow() {
-        drainIncrementalCalls(true);
+        startDrainingNow(null);
+    }
+
+    public void startDrainingNow(@Nullable Collection<IncrementalCall<? extends IncrementalPayload>> calls) {
+        Deque<IncrementalCallState> drains = ACTIVE_DRAINS.get();
+        drains.push(this);
+        try {
+            invokeQueuedCalls(calls);
+        } finally {
+            drains.pop();
+            if (drains.isEmpty()) {
+                ACTIVE_DRAINS.remove();
+            }
+        }
+    }
+
+    private void invokeQueuedCalls(@Nullable Collection<IncrementalCall<? extends IncrementalPayload>> calls) {
+        if (calls == null) {
+            IncrementalCall<? extends IncrementalPayload> call;
+            while ((call = incrementalCalls.poll()) != null) {
+                invoke(call);
+            }
+            return;
+        }
+
+        // A nested eager start must not recursively invoke its parent's siblings.
+        for (IncrementalCall<? extends IncrementalPayload> call : calls) {
+            if (incrementalCalls.removeLastOccurrence(call)) {
+                invoke(call);
+            }
+        }
     }
 
 }

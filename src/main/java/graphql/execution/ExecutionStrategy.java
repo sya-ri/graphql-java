@@ -16,6 +16,7 @@ import graphql.execution.directives.QueryDirectives;
 import graphql.execution.directives.QueryDirectivesImpl;
 import graphql.execution.incremental.AlternativeCallContext;
 import graphql.execution.incremental.DeferredExecutionSupport;
+import graphql.execution.incremental.IncrementalCall;
 import graphql.execution.incremental.IncrementalExecutionContextKeys;
 import graphql.execution.instrumentation.ExecuteObjectInstrumentationContext;
 import graphql.execution.instrumentation.FieldFetchingInstrumentationContext;
@@ -27,6 +28,7 @@ import graphql.execution.instrumentation.parameters.InstrumentationFieldFetchPar
 import graphql.execution.instrumentation.parameters.InstrumentationFieldParameters;
 import graphql.execution.reactive.ReactiveSupport;
 import graphql.extensions.ExtensionsBuilder;
+import graphql.incremental.IncrementalPayload;
 import graphql.introspection.Introspection;
 import graphql.language.Field;
 import graphql.normalized.ExecutableNormalizedField;
@@ -54,6 +56,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.BiConsumer;
@@ -399,8 +402,13 @@ public abstract class ExecutionStrategy {
 
         MergedSelectionSet fields = parameters.getFields();
 
+        Set<IncrementalCall<? extends IncrementalPayload>> deferredCalls = deferredExecutionSupport.createCalls();
+        boolean eager = executionContext.hasIncrementalSupport()
+                && deferredExecutionSupport.deferredFieldsCount() > 0
+                && executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false);
+        // Queue eager calls in reverse so each call is at the tail when it starts.
         executionContext.getIncrementalCallState().enqueue(
-                deferredExecutionSupport.createCalls(),
+                eager && deferredCalls.size() > 1 ? ImmutableList.copyOf(deferredCalls).reverse() : deferredCalls,
                 parameters.getAlternativeCallContext()
         );
 
@@ -423,11 +431,8 @@ public abstract class ExecutionStrategy {
 
         }
 
-        if (executionContext.hasIncrementalSupport()
-                && deferredExecutionSupport.deferredFieldsCount() > 0
-                && executionContext.getGraphQLContext().getBoolean(IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START, false)) {
-
-            executionContext.getIncrementalCallState().startDrainingNow();
+        if (eager) {
+            executionContext.getIncrementalCallState().startDrainingNow(deferredCalls);
         }
 
         return futures;

@@ -36,29 +36,36 @@ class IncrementalCallStateDeferTest extends Specification {
         results[2].incremental[0].data["a"] == "A"
     }
 
-    def "synchronous completions do not recursively drain deferred calls"() {
+    def "synchronous completions do not reenter a drain through another execution"() {
         given:
-        def incrementalCallState = new IncrementalCallState()
-        def parent = new CompletableFuture<DeferPayload>()
-        def pending = (1..5_000).collect { new CompletableFuture<DeferPayload>() }
-        incrementalCallState.enqueue({ parent } as IncrementalCall)
-        pending.each { future -> incrementalCallState.enqueue({ future } as IncrementalCall) }
-        def subscriber = new TestSubscriber<DelayedIncrementalPartialResult>()
-        incrementalCallState.startDeferredCalls().subscribe(subscriber)
-
-        when: "nested calls also complete futures from the first drain"
+        def outer = new IncrementalCallState()
+        def inner = new IncrementalCallState()
+        def pending = new CompletableFuture<DeferPayload>()
         def payload = DeferPayload.newDeferredItem().build()
-        pending.each { future ->
-            incrementalCallState.enqueue({
-                future.complete(payload)
-                CompletableFuture.completedFuture(payload)
-            } as IncrementalCall)
-        }
-        parent.complete(payload)
+        def done = CompletableFuture.completedFuture(payload)
+        def events = []
+        inner.enqueue({
+            pending.complete(payload)
+            events << "inner"
+            done
+        } as IncrementalCall)
+        outer.enqueue({ pending } as IncrementalCall)
+        outer.enqueue({
+            inner.startDrainingNow()
+            events << "outer"
+            done
+        } as IncrementalCall)
+        outer.enqueue({
+            events << "sibling"
+            done
+        } as IncrementalCall)
+
+        when:
+        def results = startAndWaitCalls(outer)
 
         then:
-        subscriber.assertComplete().assertNoErrors()
-        assertResultsSizeAndHasNextRule(1 + 2 * pending.size(), subscriber.values())
+        events == ["inner", "outer", "sibling"]
+        assertResultsSizeAndHasNextRule(3, results)
     }
 
     def "a synchronous failure after a completed call is reported to the subscriber"() {
@@ -79,18 +86,43 @@ class IncrementalCallStateDeferTest extends Specification {
         failure << [new IllegalStateException("Failed to start a deferred call"), new AssertionError("Unexpected result")]
     }
 
-    def "a synchronous failure during eager execution is thrown to the caller"() {
+    def "a synchronous failure during eager execution leaves the next call in the queue"() {
         given:
         def incrementalCallState = new IncrementalCallState()
         def failure = new IllegalStateException("Failed to start a deferred call")
-        incrementalCallState.enqueue({ throw failure } as IncrementalCall)
+        def done = { CompletableFuture.completedFuture(DeferPayload.newDeferredItem().build()) } as IncrementalCall
+        def failing = { throw failure } as IncrementalCall
+        def sibling = Mock(IncrementalCall)
+        def calls = [done, failing, sibling]
+        if (subscribed) {
+            incrementalCallState.startDeferredCalls().subscribe(new TestSubscriber())
+        }
+        incrementalCallState.enqueue(startAll ? calls : calls.reverse())
 
         when:
-        incrementalCallState.startDrainingNow()
+        if (startAll) {
+            incrementalCallState.startDrainingNow()
+        } else {
+            incrementalCallState.startDrainingNow(calls)
+        }
 
         then:
         def error = thrown(IllegalStateException)
         error == failure
+        0 * sibling.invoke()
+
+        when:
+        incrementalCallState.startDrainingNow()
+        incrementalCallState.startDrainingNow([sibling])
+
+        then:
+        1 * sibling.invoke() >> new CompletableFuture()
+
+        where:
+        startAll | subscribed
+        true     | false
+        false    | false
+        false    | true
     }
 
     def "calls within calls are enqueued correctly"() {

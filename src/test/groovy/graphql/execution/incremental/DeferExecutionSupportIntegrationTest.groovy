@@ -1729,6 +1729,45 @@ class DeferExecutionSupportIntegrationTest extends Specification {
 
     }
 
+    def "eager defers start their nested calls before the next sibling"() {
+        given:
+        def events = []
+        def sdl = '''
+            type Query { postById(id: ID!): Post }
+            type Post { id: ID! }
+        '''
+        DataFetcher post = { env ->
+            events << "parent"
+            [id: env.getArgument("id")]
+        }
+        DataFetcher id = { env ->
+            events << "child"
+            env.source.id
+        }
+        def testGraphQL = TestUtil.graphQL(sdl, [Query: [postById: post], Post: [id: id]]).build()
+        def query = '''
+            {
+                __typename
+                ... @defer { first: postById(id: 1) { ... @defer { id } } }
+                ... @defer { second: postById(id: 2) { ... @defer { id } } }
+            }
+        '''
+
+        when:
+        def input = ExecutionInput.newExecutionInput()
+                .graphQLContext([
+                        (ExperimentalApi.ENABLE_INCREMENTAL_SUPPORT)             : true,
+                        (IncrementalExecutionContextKeys.ENABLE_EAGER_DEFER_START): true
+                ])
+                .query(query)
+                .build()
+        IncrementalExecutionResult initialResult = testGraphQL.execute(input) as IncrementalExecutionResult
+
+        then:
+        events == ["parent", "child", "parent", "child"]
+        getIncrementalResults(initialResult)*.hasNext == [true, true, true, false]
+    }
+
     def "eager defer starts before initial result completes when ENABLE_EAGER_DEFER_START"() {
         given:
         def deferStarted = new CountDownLatch(1)
